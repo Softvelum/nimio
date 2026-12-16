@@ -100,6 +100,12 @@ export class NimioLive {
 
     this._audioWorkletReady = null;
     this._audioInitGen = 0; // bumped by _stopAudio() to cancel a pending init
+    // The id under which the shared state names the current audio node as
+    // the playback clock's driver (0: no node), and whether that node has
+    // reported that it processes audio.
+    this._clockNodeSeq = 0;
+    this._audioNodeId = 0;
+    this._audioNodeAlive = false;
     this._audioConfig = new AudioConfig(48000, 1, 1024); // default values
     this._audioCtxProvider = AudioContextProvider.getInstance(this._instName);
     this._audioCtrl = AudioController.getInstance(this._instName);
@@ -613,8 +619,11 @@ export class NimioLive {
       return true;
     }
 
+    // The main thread moves the playback clock until the audio worklet
+    // can; from then on this loop only reads the position.
+    this._checkClockDriver();
     let curPlayedTsUs;
-    if (this._audioCtxProvider.isSuspended()) {
+    if (this._state.getClockDriver() === 0) {
       curPlayedTsUs = this._latencyCtrl.incCurrentVideoTime(this._speed);
     } else {
       curPlayedTsUs = this._latencyCtrl.checkStateAndLoadCurrentTsUs();
@@ -927,6 +936,7 @@ export class NimioLive {
     this._state.setVideoLatestTsUs(0);
     this._state.setAudioLatestTsUs(0);
     this._state.resetCurrentTsSmp();
+    this._resetClockState();
     this._resetPlaybackTimestamps();
 
     this._cancelPauseTimeout();
@@ -1070,6 +1080,10 @@ export class NimioLive {
       }
     }
 
+    // a new id for every node: a processor left running from an earlier
+    // node can never take itself for the driver named in the shared state
+    procOptions.clockId = ++this._clockNodeSeq;
+
     this._audioNode = new AudioWorkletNode(
       this._audioContext,
       "audio-nimio-processor",
@@ -1079,6 +1093,11 @@ export class NimioLive {
         outputChannelCount: [channels],
         processorOptions: procOptions,
       },
+    );
+    this._audioNodeId = procOptions.clockId;
+    this._audioNodeAlive = false;
+    this._audioNode.port.addEventListener("message", (event) =>
+      this._onAudioNodeMessage(event),
     );
 
     this._audioNode.port.start();
@@ -1091,6 +1110,7 @@ export class NimioLive {
     }
 
     this._audioCtrl.connectSource(this._audioNode, channels);
+    this._audioCtxProvider.onContextRunning(() => this._checkClockDriver());
 
     if (this._config.syncBuffer > 0) {
       let smc = new SyncModeClock(this._audioNode.port);
@@ -1141,6 +1161,13 @@ export class NimioLive {
       this._audioCtrl.reset();
       this._audioContext = this._audioNode = this._audioWorkletReady = null;
     }
+    // A dropped node must not keep the clock: its processor may never run
+    // again, and the node that replaces it (real audio after no-audio mode)
+    // could not take over. The clock is the main thread's again until that
+    // node is alive.
+    if (this._state.getClockDriver() !== 0) this._state.setClockDriver(0);
+    this._audioNodeId = 0;
+    this._audioNodeAlive = false;
     if (this._audioBuffer) {
       this._audioBuffer.reset();
     }
@@ -1184,14 +1211,44 @@ export class NimioLive {
     this._latencyCtrl.speedFn = this._setSpeed.bind(this);
   }
 
+  // The audio worklet reports once that it processes audio. A running
+  // context alone does not prove it.
+  _onAudioNodeMessage(event) {
+    const msg = event.data;
+    if (!msg || msg.type !== "clock-alive") return;
+    if (!this._audioNodeId || msg.id !== this._audioNodeId) return;
+
+    this._audioNodeAlive = true;
+    this._checkClockDriver();
+  }
+
+  // Gives the playback clock to the current audio node once it can drive:
+  // the node exists, its context runs and it reported alive. The report can
+  // arrive before the context's own "running" event, so this runs on both,
+  // and on every tick of the render loop. The main thread is the only
+  // writer of the driver slot.
+  _checkClockDriver() {
+    if (!this._audioNode || !this._audioNodeAlive) return;
+    if (!this._audioCtxProvider.isRunning()) return;
+    if (this._state.getClockDriver() !== 0) return;
+
+    this._logger.debug(`Audio node ${this._audioNodeId} drives the clock`);
+    this._state.setClockDriver(this._audioNodeId);
+  }
+
+  // After a reset the main thread drives and playback waits for data.
+  _resetClockState() {
+    this._state.setClockDriver(0);
+    this._state.setWaitingForData(true);
+  }
+
   // Both latency controllers (this one and the worklet's) take the new
   // thresholds, but they share one playback position: only one side may seek
   // on a lowered latency, or the position would move twice. It is the side
-  // the render loop takes as the clock's driver: the worklet once its
-  // context has started, the engine before that and without an audio node.
+  // the shared state names as the clock's driver.
   _updateLatencyParams(params) {
-    const workletSeeks =
-      !!this._audioNode && !this._audioCtxProvider.isSuspended();
+    const driver = this._state.getClockDriver();
+    const workletSeeks = driver !== 0 && driver === this._audioNodeId;
     if (this._audioNode) {
       this._audioNode.port.postMessage({
         type: "latency-params",

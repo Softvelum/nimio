@@ -3,9 +3,12 @@ import { userEvent } from "vitest/browser";
 import Nimio from "@/nimio";
 import { isSharedArrayBufferSupported } from "@/shared/shared-buffer";
 
-// A lowered latency must move the playback position once. The live engine
-// and the audio worklet each hold a latency controller on the same shared
-// position; before the fix both moved it.
+// The playback clock on a real AudioContext and AudioWorklet. The live
+// engine and the audio worklet each hold a latency controller on the same
+// shared position:
+// - one of them drives the clock at a time: the main thread until the
+//   worklet processes audio, the worklet from then on;
+// - a lowered latency moves the position once.
 //
 // Runs on a real AudioContext and AudioWorklet, without a stream: the test
 // stands in for the decoders by publishing the newest video timestamp.
@@ -39,6 +42,26 @@ function feedVideo(bufferedMs) {
     );
   push();
   return setInterval(push, 10);
+}
+
+// The engine's render loop, which moves the clock while the main thread
+// drives it. The tests have no stream, so nothing starts it for them.
+function startRenderLoop() {
+  live._playbackStartTsUs = START_US;
+  live._renderVideoFrame(live._playGen);
+}
+
+// Played milliseconds per millisecond of the reference clock over the given
+// time. The reference is the wall clock while the main thread drives. For a
+// worklet it is its audio context's clock: a context stalls for some tens
+// of milliseconds after a resume, and that is the audio device's doing.
+async function measureRate(ms, ctx = null) {
+  const refMs = () => (ctx ? ctx.currentTime * 1000 : performance.now());
+  const smp0 = live._state.getCurrentTsSmp();
+  const t0 = refMs();
+  await wait(ms);
+  const playedMs = (live._state.getCurrentTsSmp() - smp0) / SMP_PER_MS;
+  return playedMs / (refMs() - t0);
 }
 
 // Resumes the context from a real click and reports whether its clock then
@@ -88,13 +111,13 @@ describe("browser test environment", () => {
   });
 });
 
-describe("a lowered latency moves the playback position once", () => {
+describe("one clock driver; a lowered latency moves the position once", () => {
   beforeEach(async () => {
     container = document.createElement("div");
     container.style.cssText = "width:640px;height:360px";
     document.body.appendChild(container);
     player = new Nimio({
-      instanceName: `latency-decrease-${++instCounter}`,
+      instanceName: `clock-${++instCounter}`,
       container,
       streamUrl: "wss://127.0.0.1:1/live/stream",
       autoplay: false,
@@ -105,7 +128,8 @@ describe("a lowered latency moves the playback position once", () => {
     // what a started playback has in place before the first frame is shown
     live._state.start();
     live._state.setPlaybackStartTsUs(START_US);
-    await live._initAudioProcessor(48000, 1, true);
+    // a stream without audio: an idle worklet node carries the clock
+    await live._startNoAudioMode();
     expect(live._audioNode).toBeTruthy();
   });
 
@@ -128,36 +152,87 @@ describe("a lowered latency moves the playback position once", () => {
     );
   });
 
+  it("blocked context: the main thread drives the clock", async () => {
+    feed = feedVideo(LATENCY_MS + 100);
+    startRenderLoop();
+
+    await expect.poll(() => live._state.getCurrentTsSmp()).toBeGreaterThan(0);
+    const rate = await measureRate(1000);
+
+    expect(live._audioContext.state).toBe("suspended");
+    expect(live._state.getClockDriver()).toBe(0);
+    expect(rate).toBeGreaterThan(0.8);
+    expect(rate).toBeLessThan(1.2);
+  });
+
   // Keep last: it clicks.
-  it("running context: the position moves by the difference, not twice", async ({
+  it("after a gesture the worklet takes the clock; a lowered latency moves the position once; a replaced node takes the clock", async ({
     skip,
   }) => {
     feed = feedVideo(LATENCY_MS + 100);
+    startRenderLoop();
+    // the main thread drives while the context is blocked
+    await expect.poll(() => live._state.getCurrentTsSmp()).toBeGreaterThan(0);
+    expect(live._state.getClockDriver()).toBe(0);
+
     const plays = await resumeByClick(live._audioContext);
     skip(
       !plays,
       "the audio context does not play after a click: no usable audio output on this machine",
     );
-    // the worklet plays: the position advances on its own
-    await expect.poll(() => live._state.getCurrentTsSmp()).toBeGreaterThan(0);
-    // In its first 1.5 s of playback the controller seeks to the target
+    // the worklet reported alive and its context runs: it gets the clock
+    await expect
+      .poll(() => live._state.getClockDriver())
+      .toBe(live._audioNodeId);
+    expect(live._audioNodeId).toBeGreaterThan(0);
+    // one driver: the clock runs at playback speed, not at twice that, which
+    // it would if the render loop kept adding its own time
+    const rate = await measureRate(1000, live._audioContext);
+    expect(rate).toBeGreaterThan(0.8);
+    expect(rate).toBeLessThan(1.2);
+
+    // In its first 1.5 s as the driver the controller may seek to the target
     // latency on its own; past that window only the requested seek can move
     // the position by the difference.
-    await wait(1700);
+    await wait(700);
     const before = live._state.getCurrentTsSmp();
+    const t0 = performance.now();
     const movedMs = () => (live._state.getCurrentTsSmp() - before) / SMP_PER_MS;
+    // what the position gained beyond playing: playback alone gains about
+    // nothing here, a seek gains the difference at once
+    const jumpedMs = () => movedMs() - (performance.now() - t0);
 
     player.setParameters({ latency: LOWER_MS });
     // the worklet applies the seek on its next audio block; the poll allows
     // for a machine on which audio processing stalls for a moment
     await expect
-      .poll(movedMs, { timeout: 3000, interval: 20 })
-      .toBeGreaterThanOrEqual(LATENCY_MS - LOWER_MS);
+      .poll(jumpedMs, { timeout: 3000, interval: 20 })
+      .toBeGreaterThan(LATENCY_MS - LOWER_MS - 300);
     // time for a second move to show, were there one
     await wait(300);
+    expect(jumpedMs()).toBeLessThan(LATENCY_MS - LOWER_MS + 300);
 
-    // the difference plus what played meanwhile; a second move would make
-    // it twice the difference
-    expect(movedMs()).toBeLessThan(2 * (LATENCY_MS - LOWER_MS) - 100);
+    // The node that drives is dropped and replaced, as when a stream's audio
+    // arrives after playback started without it. The main thread drives in
+    // between and the new node must get the clock: were the old node still
+    // named as the driver, the clock would stop for good.
+    const droppedNode = live._audioNodeId;
+    live._stopAudio();
+    expect(live._state.getClockDriver()).toBe(0);
+    await live._startNoAudioMode();
+    await expect
+      .poll(() => live._state.getClockDriver())
+      .toBe(live._audioNodeId);
+    expect(live._audioNodeId).not.toBe(droppedNode);
+    const rateAfter = await measureRate(1000, live._audioContext);
+    expect(rateAfter).toBeGreaterThan(0.8);
+    expect(rateAfter).toBeLessThan(1.2);
+
+    // A stop gives the clock back to the main thread and makes the next
+    // playback wait for data again.
+    expect(live._state.isWaitingForData()).toBe(false);
+    player.stop();
+    expect(live._state.getClockDriver()).toBe(0);
+    expect(live._state.isWaitingForData()).toBe(true);
   });
 });
