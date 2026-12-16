@@ -41,6 +41,9 @@ class AudioNimioProcessor extends AudioWorkletProcessor {
     );
 
     this._idle = options.processorOptions.idle;
+    // the id under which the shared state names this node as clock driver
+    this._clockId = options.processorOptions.clockId;
+    this._aliveReported = false;
     this._targetLatencyMs = options.processorOptions.latency;
     this._latencyCtrl = new LatencyController(
       options.processorOptions.instanceName,
@@ -55,6 +58,7 @@ class AudioNimioProcessor extends AudioWorkletProcessor {
         audio: !this._idle,
         port: this.port,
         syncBuffer: options.processorOptions.syncBuffer,
+        clockId: this._clockId,
       },
     );
     this._latencyCtrl.speedFn = this._setSpeed.bind(this);
@@ -74,9 +78,23 @@ class AudioNimioProcessor extends AudioWorkletProcessor {
       return false; // stop processing
     }
 
+    if (!this._aliveReported) {
+      // Proof for the engine that this worklet processes audio: a running
+      // context alone is not. Sent once; the engine then gives it the clock.
+      this._aliveReported = true;
+      this.port.postMessage({ type: "clock-alive", id: this._clockId });
+    }
+
     let sampleCount = (out[0].length * this._speed + 0.5) >>> 0;
     if (this._stateManager.isPaused()) {
       this._insertSilence(out, chCnt, sampleCount);
+      return true;
+    }
+
+    if (!this._latencyCtrl.isDriver()) {
+      // Not the clock driver: output silence until the engine hands the clock
+      // over. This is not an underrun, so it is not counted as silence.
+      this._insertSilence(out, chCnt, sampleCount, false);
       return true;
     }
 
@@ -90,14 +108,16 @@ class AudioNimioProcessor extends AudioWorkletProcessor {
     return true;
   }
 
-  _insertSilence(out, chCnt, sampleCount) {
+  _insertSilence(out, chCnt, sampleCount, count = true) {
     for (let c = 0; c < chCnt; c++) {
       out[c].fill(0);
     }
 
     if (!this._idle) {
-      let durUs = (this._audioConfig.smpCntToTsUs(sampleCount) + 0.5) >>> 0;
-      this._stateManager.incSilenceUs(durUs);
+      if (count) {
+        let durUs = (this._audioConfig.smpCntToTsUs(sampleCount) + 0.5) >>> 0;
+        this._stateManager.incSilenceUs(durUs);
+      }
       if (!this._audioBuffer.isShareable) {
         this._audioBuffer.ensureCapacity();
       }

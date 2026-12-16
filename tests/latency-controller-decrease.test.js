@@ -77,6 +77,8 @@ describe("LatencyController: a latency decrease", () => {
       live._logger = { error: vi.fn(), warn: vi.fn(), debug: vi.fn() };
       live._config = { latency: 3000, latencyTolerance: 0, syncBuffer: 0 };
       live._latencyCtrl = createController(state);
+      // the engine asks the shared state which side drives the clock
+      live._state = state;
 
       live.setParameters({ latency: 10 });
 

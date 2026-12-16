@@ -19,6 +19,12 @@ export const IDX = {
   MIN_BUFFER_LONG: 16,
   MIN_BUFFER_EMA: 17,
   CURRENT_SPEED: 18,
+  // Who moves the playback clock: 0 is the main thread, any other value is
+  // the id of the audio worklet node that does. Written by the main thread.
+  CLOCK_DRIVER: 19,
+  // The clock driver's decision: 0 while playback waits for data, 1 once it
+  // has enough. A zeroed state so reads as "main thread drives, waiting".
+  DATA_READY: 20,
 };
 export const MODE = {
   LIVE: "live",
