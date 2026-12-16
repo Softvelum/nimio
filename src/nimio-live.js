@@ -1184,14 +1184,21 @@ export class NimioLive {
     this._latencyCtrl.speedFn = this._setSpeed.bind(this);
   }
 
+  // Both latency controllers (this one and the worklet's) take the new
+  // thresholds, but they share one playback position: only one side may seek
+  // on a lowered latency, or the position would move twice. It is the side
+  // the render loop takes as the clock's driver: the worklet once its
+  // context has started, the engine before that and without an audio node.
   _updateLatencyParams(params) {
+    const workletSeeks =
+      !!this._audioNode && !this._audioCtxProvider.isSuspended();
     if (this._audioNode) {
       this._audioNode.port.postMessage({
         type: "latency-params",
-        data: params,
+        data: { ...params, seek: workletSeeks },
       });
     }
-    this._latencyCtrl.setParams(params);
+    this._latencyCtrl.setParams({ ...params, seek: !workletSeeks });
   }
 
   _createMediaGrabber(params) {
