@@ -60,7 +60,9 @@ const isolationHeaders = {
   "Cross-Origin-Embedder-Policy": "require-corp",
 };
 
-function browserTestConfig(browser) {
+// Shared by the Playwright run (this file) and the WebDriver run
+// (vitest.webdriver.config.js).
+export function browserTestConfig(browser) {
   return mergeConfig(viteConfig, {
     server: isolated ? { headers: isolationHeaders } : {},
     define: { __NIMIO_ISOLATED__: JSON.stringify(isolated) },

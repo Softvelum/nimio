@@ -100,11 +100,11 @@ describe("Nimio.destroy() releases per-instance resources (#93)", () => {
       const first = startAudio(player, 48000);
 
       const second = startAudio(player, 44100);
-      await waitStateChange();
 
       expect(second).not.toBe(first);
+      // closing takes a browser-dependent time (Firefox: often over 50 ms)
+      await expect.poll(() => first.state).toBe("closed");
       expect(second.state).not.toBe("closed");
-      expect(first.state).toBe("closed");
     });
 
     it("is recreated when the cached one was closed externally", async () => {
@@ -124,7 +124,9 @@ describe("Nimio.destroy() releases per-instance resources (#93)", () => {
       const oldCtx = startAudio(first);
       first.destroy();
       // Integrator workaround from the issue: close the context manually.
-      if (oldCtx.state !== "closed") await oldCtx.close();
+      // destroy() has started closing it already; Firefox rejects a second
+      // close() while the first is still in progress.
+      if (oldCtx.state !== "closed") await oldCtx.close().catch(() => {});
 
       const second = createPlayer(name);
       const ctx = startAudio(second);

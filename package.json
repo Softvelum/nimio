@@ -68,17 +68,21 @@
     "test:ci": "vitest run",
     "test:browser": "vitest run --config vitest.browser.config.js",
     "test:browser:all": "NIMIO_BROWSERS=chromium,webkit vitest run --config vitest.browser.config.js && NIMIO_ISOLATED=1 NIMIO_BROWSERS=chromium,webkit vitest run --config vitest.browser.config.js",
+    "test:browser:safari": "NIMIO_WEBDRIVER_BROWSERS=safari vitest run --config vitest.webdriver.config.js && NIMIO_ISOLATED=1 NIMIO_WEBDRIVER_BROWSERS=safari vitest run --config vitest.webdriver.config.js",
+    "test:browser:firefox": "NIMIO_WEBDRIVER_BROWSERS=firefox vitest run --config vitest.webdriver.config.js && NIMIO_ISOLATED=1 NIMIO_WEBDRIVER_BROWSERS=firefox vitest run --config vitest.webdriver.config.js",
     "coverage": "npx vitest run --coverage tests",
     "prepublishOnly": "npm run test:ci && npm run build:pkg"
   },
   "devDependencies": {
     "@vitest/browser-playwright": "^4.1.11",
+    "@vitest/browser-webdriverio": "^4.1.11",
     "@vitest/coverage-v8": "^4.1.11",
     "jsdom": "^28.1.0",
     "prettier": "^3.8.3",
     "rollup-plugin-copy": "^3.5.0",
     "tseep": "^1.3.1",
     "vite": "^7.3.6",
-    "vitest": "^4.1.11"
+    "vitest": "^4.1.11",
+    "webdriverio": "^10.1.0"
   }
 }
