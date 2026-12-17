@@ -40,7 +40,6 @@ class AudioController {
   }
 
   reset() {
-    this._audioCtxProvider.reset();
     this._ready = false;
   }
 

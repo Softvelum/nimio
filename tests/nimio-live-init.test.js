@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { releaseInstances } from "@/shared/service";
 import { EventBus } from "@/event-bus";
+import { AudioContextProvider } from "@/audio/context-provider";
 
 // The real constructor runs under jsdom with a stubbed Worker. The media
 // grabber is the last thing the constructor creates, after the transport
@@ -85,6 +86,69 @@ describe("NimioLive constructor failure", () => {
       type: "terminate",
     });
     live.destroy();
+  });
+});
+
+describe("NimioLive clock take-back subscription", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    probe.fail = false;
+    FakeWorker.instances.length = 0;
+    releaseInstances("Init");
+  });
+
+  it("the constructor subscribes once and destroy() unsubscribes", () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("Worker", FakeWorker);
+    const unsubscribe = vi.fn();
+    const provider = AudioContextProvider.getInstance("Init");
+    const subscribe = vi
+      .spyOn(provider, "onStateChange")
+      .mockReturnValue(unsubscribe);
+
+    const live = new NimioLive(
+      "Init",
+      { hideControls: vi.fn(), clear: vi.fn() },
+      { ...config, autoplay: false, screenshots: undefined },
+    );
+    try {
+      expect(subscribe).toHaveBeenCalledTimes(1);
+      expect(unsubscribe).not.toHaveBeenCalled();
+
+      // what the subscription does: a state change checks the clock driver
+      const check = vi
+        .spyOn(live, "_checkClockDriver")
+        .mockImplementation(() => {});
+      subscribe.mock.calls[0][0]();
+      expect(check).toHaveBeenCalledTimes(1);
+      check.mockRestore();
+    } finally {
+      live.destroy();
+    }
+    expect(unsubscribe).toHaveBeenCalledTimes(1);
+  });
+
+  it("a constructor failure unsubscribes", () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("Worker", FakeWorker);
+    probe.fail = true;
+    const unsubscribe = vi.fn();
+    vi.spyOn(
+      AudioContextProvider.getInstance("Init"),
+      "onStateChange",
+    ).mockReturnValue(unsubscribe);
+
+    expect(
+      () =>
+        new NimioLive(
+          "Init",
+          { hideControls: vi.fn(), clear: vi.fn() },
+          config,
+        ),
+    ).toThrow("grabber boom");
+
+    expect(unsubscribe).toHaveBeenCalledTimes(1);
   });
 });
 

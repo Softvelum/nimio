@@ -5,6 +5,7 @@ class AudioContextProvider {
   constructor(instName) {
     this._instName = instName;
     this._logger = LoggersFactory.create(instName, "AudioContextProvider");
+    this._stateListeners = new Set();
   }
 
   init(sampleRate) {
@@ -21,7 +22,7 @@ class AudioContextProvider {
     }
 
     if (this._audioCtx) {
-      if (this._suspended) {
+      if (this.isSuspended()) {
         this._logger.debug("Trying to resume suspended audio context");
         this._audioCtx.resume();
       }
@@ -34,49 +35,28 @@ class AudioContextProvider {
       return false;
     }
 
-    this._audioCtx = new AudioCtxClass({
+    const ctx = new AudioCtxClass({
       sampleRate: sampleRate || 48000,
       latencyHint: "interactive",
     });
-    this._suspended = false;
+    this._audioCtx = ctx;
 
-    // setInterval(() => {
-    //   this._logger.debug(
-    //     `Channels: ${that._audioCtx.destination.channelCount}, Max: ${that._audioCtx.destination.maxChannelCount}, state: ${that._audioCtx.state}`
-    //   );
-    // }, 200);
-
-    if (this._audioCtx.state === "suspended") {
-      this._callbacks = [];
-      let provider = this;
-      this._audioCtx.onstatechange = function () {
-        provider._logger.debug(
-          `onstatechange state=${provider._audioCtx.state}, suspended=${provider._suspended}`,
-        );
-
-        if (provider._suspended && "running" === provider._audioCtx.state) {
-          provider._logger.debug("Audio context switched to running");
-          provider._audioCtx.onstatechange = undefined;
-          provider._suspended = false;
-
-          for (let i = 0; i < provider._callbacks.length; i++) {
-            provider._callbacks[i](provider._audioCtx);
-          }
-          provider._callbacks = undefined;
-        }
-      };
+    // The handler follows the context for its whole life, whatever its initial state
+    ctx.onstatechange = () => this._onCtxStateChange(ctx);
+    if (ctx.state === "suspended") {
       this._logger.debug("Audio context is created, but it's suspended");
-      this._suspended = true;
     }
   }
 
-  reset() {
-    this._callbacks = undefined;
-    this._suspended = false;
+  _onCtxStateChange(ctx) {
+    this._logger.debug(`onstatechange state=${ctx.state}`);
+
+    for (const cb of [...this._stateListeners]) {
+      cb(ctx);
+    }
   }
 
   close() {
-    this.reset();
     if (!this._audioCtx) return;
 
     const ctx = this._audioCtx;
@@ -91,27 +71,24 @@ class AudioContextProvider {
 
   destroy() {
     this.close();
+    this._stateListeners.clear();
   }
 
-  onContextRunning(cb) {
-    if (!this._suspended) {
-      cb(this._audioCtx);
-      return;
-    }
-
-    if (!this._callbacks) {
-      this._logger.error("onContextRunning callbacks are not defined");
-      return;
-    }
-    this._callbacks.push(cb);
+  // Calls cb(ctx) on every state change of the current context; survives
+  // close() (applies to the next context), dropped by destroy()
+  onStateChange(cb) {
+    this._stateListeners.add(cb);
+    return () => {
+      this._stateListeners.delete(cb);
+    };
   }
 
   isRunning() {
-    return this._audioCtx && !this._suspended;
+    return this._audioCtx?.state === "running";
   }
 
   isSuspended() {
-    return this._suspended;
+    return this._audioCtx?.state === "suspended";
   }
 
   setChannelCount(val) {
