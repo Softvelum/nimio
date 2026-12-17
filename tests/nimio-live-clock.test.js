@@ -20,6 +20,7 @@ function createEngine({ node = true, alive = false, running = false } = {}) {
   live._audioNodeId = NODE;
   live._audioNodeAlive = alive;
   live._ctx = { running };
+  live._latencyCtrl = { releaseClock: vi.fn(() => false) };
   live._audioCtxProvider = { isRunning: () => live._ctx.running };
   return live;
 }
@@ -81,6 +82,56 @@ describe("NimioLive gives the clock to the audio worklet", () => {
   });
 });
 
+describe("NimioLive resyncs a stale position before it gives the clock", () => {
+  it("a give calls releaseClock() once, before the driver slot is written", () => {
+    const live = createEngine({ alive: true, running: true });
+    const order = [];
+    live._latencyCtrl.releaseClock.mockImplementation(() => {
+      order.push("resync");
+      return true;
+    });
+    const write = vi.spyOn(live._state, "setClockDriver");
+    write.mockImplementation(() => order.push("write"));
+
+    live._checkClockDriver();
+
+    expect(live._latencyCtrl.releaseClock).toHaveBeenCalledTimes(1);
+    expect(order).toEqual(["resync", "write"]);
+  });
+
+  it("no call while the give conditions do not hold", () => {
+    for (const opts of [
+      { running: true },
+      { alive: true },
+      { node: false, alive: true, running: true },
+    ]) {
+      const live = createEngine(opts);
+      live._checkClockDriver();
+      expect(live._latencyCtrl.releaseClock).not.toHaveBeenCalled();
+    }
+  });
+
+  it("no call when the slot already names a node", () => {
+    const live = createEngine({ alive: true, running: true });
+    live._state.setClockDriver(9);
+
+    live._checkClockDriver();
+
+    expect(live._latencyCtrl.releaseClock).not.toHaveBeenCalled();
+  });
+
+  it("no call on a take-back", () => {
+    const live = createEngine({ alive: true, running: true });
+    live._state.setClockDriver(NODE);
+
+    live._ctx.running = false;
+    live._checkClockDriver();
+
+    expect(live._state.getClockDriver()).toBe(0);
+    expect(live._latencyCtrl.releaseClock).not.toHaveBeenCalled();
+  });
+});
+
 describe("NimioLive and the worklet's alive report", () => {
   it("alive from the current node while the context runs: the clock is given", () => {
     const live = createEngine({ running: true });
@@ -98,7 +149,7 @@ describe("NimioLive and the worklet's alive report", () => {
     expect(live._state.getClockDriver()).toBe(0);
 
     live._ctx.running = true;
-    live._checkClockDriver(); // what the provider's running callback calls
+    live._checkClockDriver(); // what a state change of the context calls
     expect(live._state.getClockDriver()).toBe(NODE);
   });
 
@@ -118,6 +169,76 @@ describe("NimioLive and the worklet's alive report", () => {
     live._onAudioNodeMessage({ data: null });
 
     expect(live._audioNodeAlive).toBe(false);
+  });
+});
+
+describe("NimioLive takes the clock back", () => {
+  it("the node drives and the context stops running: the main thread drives", () => {
+    const live = createEngine({ alive: true, running: true });
+    live._checkClockDriver();
+    expect(live._state.getClockDriver()).toBe(NODE);
+
+    live._ctx.running = false;
+    live._checkClockDriver();
+
+    expect(live._state.getClockDriver()).toBe(0);
+  });
+
+  it("the node drives and the context runs: the slot is not written", () => {
+    const live = createEngine({ alive: true, running: true });
+    live._state.setClockDriver(NODE);
+    const write = vi.spyOn(live._state, "setClockDriver");
+
+    live._checkClockDriver();
+
+    expect(write).not.toHaveBeenCalled();
+    expect(live._state.getClockDriver()).toBe(NODE);
+  });
+
+  it("the context runs again: the same node gets the clock without a new alive report", () => {
+    const live = createEngine({ alive: true, running: true });
+    live._checkClockDriver();
+    live._ctx.running = false;
+    live._checkClockDriver();
+    expect(live._state.getClockDriver()).toBe(0);
+
+    live._ctx.running = true;
+    live._checkClockDriver();
+
+    expect(live._state.getClockDriver()).toBe(NODE);
+    expect(live._audioNodeAlive).toBe(true);
+  });
+
+  it("the slot names a node the engine no longer has: the clock is taken back", () => {
+    const live = createEngine({ node: false });
+    live._state.setClockDriver(NODE);
+
+    live._checkClockDriver();
+
+    expect(live._state.getClockDriver()).toBe(0);
+  });
+
+  it("the slot is 0, no node, the context is not running: nothing is written", () => {
+    const live = createEngine({ node: false });
+    const write = vi.spyOn(live._state, "setClockDriver");
+
+    live._checkClockDriver();
+
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it("a take-back writes the slot once across repeated checks", () => {
+    const live = createEngine({ alive: true, running: true });
+    live._checkClockDriver();
+    live._ctx.running = false;
+    const write = vi.spyOn(live._state, "setClockDriver");
+
+    live._checkClockDriver();
+    live._checkClockDriver();
+    live._checkClockDriver();
+
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(write).toHaveBeenCalledWith(0);
   });
 });
 

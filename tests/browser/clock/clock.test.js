@@ -7,8 +7,11 @@ import { isSharedArrayBufferSupported } from "@/shared/shared-buffer";
 // engine and the audio worklet each hold a latency controller on the same
 // shared position:
 // - one of them drives the clock at a time: the main thread until the
-//   worklet processes audio, the worklet from then on;
-// - a lowered latency moves the position once.
+//   worklet processes audio and while its context does not run, the worklet
+//   otherwise;
+// - a lowered latency moves the position once;
+// - after a gap in the main thread's ticks the position moves to the target
+//   latency, not by the time of the gap.
 //
 // Runs on a real AudioContext and AudioWorklet, without a stream: the test
 // stands in for the decoders by publishing the newest video timestamp.
@@ -16,9 +19,10 @@ import { isSharedArrayBufferSupported } from "@/shared/shared-buffer";
 // Order matters in this file. Vitest reuses one page for several test files,
 // and a click leaves that page with user activation for good: every
 // AudioContext created afterwards starts running. So the tests that need a
-// context blocked by the autoplay policy come first, the only click of the
-// browser suite is in the last test, and no other browser test file may
-// click.
+// context blocked by the autoplay policy come first, then the clicking test
+// (the only click of the browser suite), then the tests that need a running
+// context and rely on the activation it leaves. No other browser test file
+// may click.
 
 const SMP_PER_MS = 48; // 48 kHz
 const START_US = 1_000_000;
@@ -27,6 +31,8 @@ const LOWER_MS = 1000;
 
 let instCounter = 0;
 let player, container, live, feed;
+// Newest data published on top of the steady feed, as after a burst
+let feedExtraMs = 0;
 
 function wait(ms) {
   return new Promise((r) => setTimeout(r, ms));
@@ -38,10 +44,26 @@ function feedVideo(bufferedMs) {
   const t0 = performance.now();
   const push = () =>
     live._state.setVideoLatestTsUs(
-      START_US + (bufferedMs + performance.now() - t0) * 1000,
+      START_US + (bufferedMs + feedExtraMs + performance.now() - t0) * 1000,
     );
   push();
   return setInterval(push, 10);
+}
+
+// The playback position in microseconds of stream time
+function positionUs() {
+  return START_US + (live._state.getCurrentTsSmp() * 1000) / SMP_PER_MS;
+}
+
+// Whether the context runs and its clock advances within the given time
+async function playsWithin(ctx, ms) {
+  const t0 = ctx.currentTime;
+  const deadline = performance.now() + ms;
+  while (performance.now() < deadline) {
+    if (ctx.state === "running" && ctx.currentTime > t0) return true;
+    await wait(50);
+  }
+  return false;
 }
 
 // The engine's render loop, which moves the clock while the main thread
@@ -83,13 +105,7 @@ async function resumeByClick(ctx) {
   } finally {
     button.remove();
   }
-  const t0 = ctx.currentTime;
-  const deadline = performance.now() + 3000;
-  while (performance.now() < deadline) {
-    if (ctx.state === "running" && ctx.currentTime > t0) return true;
-    await wait(50);
-  }
-  return false;
+  return playsWithin(ctx, 3000);
 }
 
 // Proves the run's configuration before the tests below rely on it.
@@ -113,6 +129,7 @@ describe("browser test environment", () => {
 
 describe("one clock driver; a lowered latency moves the position once", () => {
   beforeEach(async () => {
+    feedExtraMs = 0;
     container = document.createElement("div");
     container.style.cssText = "width:640px;height:360px";
     document.body.appendChild(container);
@@ -165,7 +182,47 @@ describe("one clock driver; a lowered latency moves the position once", () => {
     expect(rate).toBeLessThan(1.2);
   });
 
-  // Keep last: it clicks.
+  it("blocked context: after a gap the position moves to the target latency, not past the newest data", async () => {
+    feed = feedVideo(LATENCY_MS + 100);
+    startRenderLoop();
+    await expect.poll(() => live._state.getCurrentTsSmp()).toBeGreaterThan(0);
+    await wait(1000);
+    expect(live._state.getClockDriver()).toBe(0);
+
+    // A 5000 ms gap in the main thread's ticks, as in a hidden tab: its
+    // controller's clock jumps ahead, while the stream delivered only
+    // 2000 ms more than real time meanwhile. Both change before the next
+    // tick, so that tick sees the gap and the newer data together.
+    const ctrl = live._latencyCtrl;
+    const curTimeMs = ctrl._getCurTimeMs;
+    feedExtraMs = 2000;
+    live._state.setVideoLatestTsUs(live._state.getVideoLatestTsUs() + 2000_000);
+    ctrl._getCurTimeMs = () => curTimeMs() + 5000;
+
+    const before = positionUs();
+    const t0 = performance.now();
+    const availableMs = () =>
+      (live._state.getVideoLatestTsUs() - positionUs()) / 1000;
+    await expect
+      .poll(() => Math.abs(availableMs() - LATENCY_MS), {
+        timeout: 500,
+        interval: 10,
+      })
+      .toBeLessThan(300);
+    // what the position gained beyond playing time: the excess buffer,
+    // about 2100 ms, not the 5000 ms of the gap
+    const jumpedMs = (positionUs() - before) / 1000 - (performance.now() - t0);
+    expect(jumpedMs).toBeLessThan(3000);
+    expect(positionUs()).toBeLessThan(live._state.getVideoLatestTsUs());
+    expect(live._state.isWaitingForData()).toBe(false);
+
+    const rate = await measureRate(1000);
+    expect(rate).toBeGreaterThan(0.8);
+    expect(rate).toBeLessThan(1.2);
+  });
+
+  // The click: the tests above need a blocked context, the tests below a
+  // running one.
   it("after a gesture the worklet takes the clock; a lowered latency moves the position once; a replaced node takes the clock", async ({
     skip,
   }) => {
@@ -234,5 +291,83 @@ describe("one clock driver; a lowered latency moves the position once", () => {
     player.stop();
     expect(live._state.getClockDriver()).toBe(0);
     expect(live._state.isWaitingForData()).toBe(true);
+  });
+
+  // Needs the user activation the clicking test leaves on the page.
+  it("a context suspended while it plays: the main thread takes the clock and gives it back", async ({
+    skip,
+  }) => {
+    // A new node on a new context, with a listener on its port before any
+    // message can arrive: no await lies between the node's creation and the
+    // listener, so the count covers the node's whole life.
+    live._stopAudio();
+    await live._startNoAudioMode();
+    const node = live._audioNode;
+    const nodeId = live._audioNodeId;
+    let aliveMsgs = 0;
+    node.port.addEventListener("message", (e) => {
+      if (e.data?.type === "clock-alive") aliveMsgs++;
+    });
+    const ctx = live._audioContext;
+    skip(
+      !(await playsWithin(ctx, 3000)),
+      "the audio context does not play: no user activation (the clicking test did not run) or no usable audio output on this machine",
+    );
+
+    feed = feedVideo(LATENCY_MS + 100);
+    startRenderLoop();
+    await expect.poll(() => live._state.getClockDriver()).toBe(nodeId);
+    await wait(500);
+
+    // from here to the end playback never waits for data
+    let waited = false;
+    const waitWatch = setInterval(() => {
+      if (live._state.isWaitingForData()) waited = true;
+    }, 5);
+    try {
+      // the context stops: the main thread takes the clock, video time
+      // keeps moving, and the position does not jump at the take-back
+      const before = positionUs();
+      const t0 = performance.now();
+      await ctx.suspend();
+      await expect
+        .poll(() => live._state.getClockDriver(), { interval: 10 })
+        .toBe(0);
+      const takeBackJumpMs =
+        (positionUs() - before) / 1000 - (performance.now() - t0);
+      expect(Math.abs(takeBackJumpMs)).toBeLessThan(300);
+
+      const ctxT0 = ctx.currentTime;
+      const wallT0 = performance.now();
+      const rate = await measureRate(1000);
+      expect(rate).toBeGreaterThan(0.8);
+      expect(rate).toBeLessThan(1.2);
+      expect(ctx.state).toBe("suspended");
+      expect(live._state.getClockDriver()).toBe(0);
+      // the context's own clock stood still, so the worklet could not drive
+      expect(performance.now() - wallT0).toBeGreaterThan(900);
+      expect((ctx.currentTime - ctxT0) * 1000).toBeLessThan(100);
+
+      // the context runs again: the same node gets the clock back without
+      // a new alive report, and the clock runs at playback speed
+      const beforeGive = positionUs();
+      const t1 = performance.now();
+      await ctx.resume();
+      await expect
+        .poll(() => live._state.getClockDriver(), { interval: 10 })
+        .toBe(nodeId);
+      const giveJumpMs =
+        (positionUs() - beforeGive) / 1000 - (performance.now() - t1);
+      const rateAfter = await measureRate(1000, ctx);
+      expect(Math.abs(giveJumpMs)).toBeLessThan(300);
+      expect(rateAfter).toBeGreaterThan(0.8);
+      expect(rateAfter).toBeLessThan(1.2);
+      expect(live._audioNode).toBe(node);
+      expect(aliveMsgs).toBe(1);
+    } finally {
+      clearInterval(waitWatch);
+    }
+    expect(waited).toBe(false);
+    expect(live._state.isWaitingForData()).toBe(false);
   });
 });

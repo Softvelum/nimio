@@ -65,8 +65,8 @@ function createAudioEngine(ctx) {
   };
   live._vuMeterSvc = { setAudioInfo: vi.fn(), isInitialized: () => false };
   live._workletLogReceiver = { add: vi.fn() };
-  live._latencyCtrl = {};
-  live._clock = { driver: 0, running: false, onRunning: [] };
+  live._latencyCtrl = { releaseClock: vi.fn(() => false) };
+  live._clock = { driver: 0, running: false };
   live._state = {
     isShared: () => true,
     isStopped: () => false,
@@ -76,7 +76,6 @@ function createAudioEngine(ctx) {
   };
   live._audioCtxProvider = {
     isRunning: () => live._clock.running,
-    onContextRunning: (cb) => live._clock.onRunning.push(cb),
   };
   live._advertizerEval = { hasPendingActions: () => false };
   live._syncModeParams = { inited: false };
@@ -343,7 +342,7 @@ describe("NimioLive audio node and the clock driver", () => {
     expect(live._clock.driver).toBe(clockId(nodes[0]));
   });
 
-  it("alive while the context is blocked: the clock is given when it starts running", async () => {
+  it("alive while the context is blocked: the clock check gives the clock once it runs", async () => {
     const ctx = controllableContext();
     const live = createAudioEngine(ctx);
     await initNode(live, ctx);
@@ -352,7 +351,24 @@ describe("NimioLive audio node and the clock driver", () => {
     expect(live._clock.driver).toBe(0);
 
     live._clock.running = true;
-    live._clock.onRunning.forEach((cb) => cb());
+    live._checkClockDriver();
+    expect(live._clock.driver).toBe(clockId(nodes[0]));
+  });
+
+  it("the clock check takes the clock back from a real node when the context stops, and gives it again", async () => {
+    const ctx = controllableContext();
+    const live = createAudioEngine(ctx);
+    live._clock.running = true;
+    await initNode(live, ctx);
+    send({ type: "clock-alive", id: clockId(nodes[0]) });
+    expect(live._clock.driver).toBe(clockId(nodes[0]));
+
+    live._clock.running = false;
+    live._checkClockDriver();
+    expect(live._clock.driver).toBe(0);
+
+    live._clock.running = true;
+    live._checkClockDriver();
     expect(live._clock.driver).toBe(clockId(nodes[0]));
   });
 

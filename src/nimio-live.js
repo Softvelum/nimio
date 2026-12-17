@@ -108,6 +108,10 @@ export class NimioLive {
     this._audioNodeAlive = false;
     this._audioConfig = new AudioConfig(48000, 1, 1024); // default values
     this._audioCtxProvider = AudioContextProvider.getInstance(this._instName);
+    // Every context state change may hand the clock over, in either direction
+    this._unsubClockState = this._audioCtxProvider.onStateChange(() =>
+      this._checkClockDriver(),
+    );
     this._audioCtrl = AudioController.getInstance(this._instName);
     this._vuMeterSvc = VUMeterService.getInstance(this._instName);
 
@@ -140,6 +144,7 @@ export class NimioLive {
   _rollbackInit() {
     this._destroyed = true;
     runCleanupSteps(this._logger, "init rollback", [
+      ["clock state subscription", () => this._unsubClockState?.()],
       [
         "autoplay",
         () => {
@@ -444,6 +449,7 @@ export class NimioLive {
     // listener invoked from the closing stop, for example); the first error
     // is rethrown once the engine has released everything
     const errors = runCleanupSteps(this._logger, "destroy", [
+      ["clock state subscription", () => this._unsubClockState?.()],
       ["stop", () => this.stop()],
       // stop() returns early on a stopped engine, and _resetPlayback() may
       // have thrown before its last steps: release whatever still exists
@@ -1110,7 +1116,6 @@ export class NimioLive {
     }
 
     this._audioCtrl.connectSource(this._audioNode, channels);
-    this._audioCtxProvider.onContextRunning(() => this._checkClockDriver());
 
     if (this._config.syncBuffer > 0) {
       let smc = new SyncModeClock(this._audioNode.port);
@@ -1222,16 +1227,34 @@ export class NimioLive {
     this._checkClockDriver();
   }
 
-  // Gives the playback clock to the current audio node once it can drive:
-  // the node exists, its context runs and it reported alive. The report can
-  // arrive before the context's own "running" event, so this runs on both,
-  // and on every tick of the render loop. The main thread is the only
-  // writer of the driver slot.
+  // Hands the playback clock over. The current audio node gets it once it
+  // can drive: the node exists, its context runs and it reported alive. The
+  // report can arrive before the context's own "running" event, so this runs
+  // on both, and on every tick of the render loop. A node that drives while
+  // its context is not running cannot advance the position: the main thread
+  // takes the clock back, and the node gets it again when the context runs
+  // (the alive report is once per node and stays valid). The main thread is
+  // the only writer of the driver slot; this check writes it only on a
+  // change.
   _checkClockDriver() {
-    if (!this._audioNode || !this._audioNodeAlive) return;
-    if (!this._audioCtxProvider.isRunning()) return;
-    if (this._state.getClockDriver() !== 0) return;
+    const running = this._audioCtxProvider.isRunning();
+    if (this._state.getClockDriver() !== 0) {
+      if (!running) {
+        this._logger.debug(
+          "Audio context is not running, the main thread takes the clock",
+        );
+        this._state.setClockDriver(0);
+      }
+      return;
+    }
 
+    if (!this._audioNode || !this._audioNodeAlive) return;
+    if (!running) return;
+
+    // A position that stood still through a gap must not be handed over as
+    // it is. Shared-state writes reach the worklet in order, so the resync
+    // comes before the driver write.
+    this._latencyCtrl.releaseClock();
     this._logger.debug(`Audio node ${this._audioNodeId} drives the clock`);
     this._state.setClockDriver(this._audioNodeId);
   }
