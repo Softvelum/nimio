@@ -3,7 +3,7 @@ import { StateManager } from "@/state-manager";
 import { STATE, IDX } from "@/shared/values";
 import { createSharedBuffer } from "@/shared/shared-buffer";
 
-const bufferLength = 20;
+const bufferLength = Object.values(IDX).flat().length;
 let manager;
 let isShared;
 
@@ -17,6 +17,21 @@ describe("StateManager", () => {
     flags.fill(0);
     manager = new StateManager(buffer);
     isShared = manager.isShared();
+  });
+
+  it("a new state reads as: the main thread drives, waiting for data", () => {
+    expect(manager.getClockDriver()).toBe(0);
+    expect(manager.isWaitingForData()).toBe(true);
+  });
+
+  it("stores the clock driver and the waiting decision", () => {
+    manager.setClockDriver(7);
+    manager.setWaitingForData(false);
+    expect(manager.getClockDriver()).toBe(7);
+    expect(manager.isWaitingForData()).toBe(false);
+
+    manager.setWaitingForData(true);
+    expect(manager.isWaitingForData()).toBe(true);
   });
 
   it("set and get state correctly", () => {
@@ -284,6 +299,16 @@ describe("StateManager on PortMessage", () => {
       });
     });
 
+    it("mirrors the clock driver and the waiting decision", async () => {
+      manager.setClockDriver(3);
+      await waitForCounterManager();
+      expect(counterManager.getClockDriver()).toBe(3);
+
+      counterManager.setWaitingForData(false);
+      await waitForManager();
+      expect(manager.isWaitingForData()).toBe(false);
+    });
+
     it("handle state", async () => {
       manager.start();
       await waitForCounterManager();
@@ -419,6 +444,16 @@ describe("StateManager on PortMessage", () => {
         sendInit: false,
         reducePost: true,
       });
+    });
+
+    it("mirrors the clock driver and the waiting decision", async () => {
+      manager.setClockDriver(3);
+      await waitForCounterManager();
+      expect(counterManager.getClockDriver()).toBe(3);
+
+      counterManager.setWaitingForData(false);
+      await waitForManager();
+      expect(manager.isWaitingForData()).toBe(false);
     });
 
     it("handle state", async () => {
