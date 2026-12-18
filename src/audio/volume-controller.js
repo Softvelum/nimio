@@ -13,7 +13,6 @@ class AudioVolumeController {
 
   init(volumeId, muted) {
     this._audioCtx = this._audioCtxProvider.get();
-    this._suspended = this._audioCtxProvider.isSuspended();
     if (this._gainer) {
       // Audio context is the same, so there's no need to re-initialize
       // volume controller. The volumeId is always the same for given instance
@@ -42,7 +41,7 @@ class AudioVolumeController {
 
   setVolume(val) {
     if (!this._gainer) return false;
-    this._checkSuspended();
+    this._resumeIfSuspended();
 
     val = this._storeVolume(val);
     this._eventBus.emit("nimio:volume-set", val);
@@ -67,7 +66,7 @@ class AudioVolumeController {
 
   mute() {
     if (!this._gainer) return false;
-    this._checkSuspended();
+    this._resumeIfSuspended();
 
     this._eventBus.emit("nimio:muted", true);
     this._gainer.gain.setValueAtTime(0, this._audioCtx.currentTime);
@@ -77,7 +76,7 @@ class AudioVolumeController {
 
   unmute() {
     if (!this._gainer) return false;
-    this._checkSuspended();
+    this._resumeIfSuspended();
 
     this._eventBus.emit("nimio:muted", false);
     let vol = this._lastVolume >= 0 ? this._lastVolume / 100 : 1;
@@ -90,13 +89,9 @@ class AudioVolumeController {
     return this._gainer;
   }
 
-  _checkSuspended() {
-    if (this._suspended) {
-      this._audioCtx.resume();
-      this._audioCtxProvider.onContextRunning(() => {
-        this._suspended = false;
-      });
-    }
+  // A volume change is a resume point for a context suspended at that moment
+  _resumeIfSuspended() {
+    if (this._audioCtx.state === "suspended") this._audioCtx.resume();
   }
 
   _getStoredVolume() {

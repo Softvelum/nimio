@@ -4,7 +4,7 @@ import { releaseInstances } from "@/shared/service";
 
 // The provider is a per-instance service: the facade's destroy releases it,
 // which must close the context it created, exactly once, and drop every
-// callback waiting for a suspended context to run.
+// state-change subscriber.
 let created;
 
 class FakeAudioContext {
@@ -60,7 +60,7 @@ describe("AudioContextProvider.destroy()", () => {
     expect(provider.get()).toBeUndefined();
   });
 
-  it("clears the state-change handler and the pending callbacks of a suspended context", () => {
+  it("clears the state-change handler of a suspended context", () => {
     class Suspended extends FakeAudioContext {
       constructor(opts) {
         super(opts);
@@ -70,15 +70,12 @@ describe("AudioContextProvider.destroy()", () => {
     vi.stubGlobal("AudioContext", Suspended);
     provider.init(48000);
     const ctx = created[0];
-    const cb = vi.fn();
-    provider.onContextRunning(cb);
     expect(typeof ctx.onstatechange).toBe("function");
 
     provider.destroy();
 
     expect(ctx.onstatechange).toBeUndefined();
     expect(provider.isSuspended()).toBe(false);
-    expect(cb).not.toHaveBeenCalled();
   });
 
   it("logs a rejected close() instead of throwing", async () => {
@@ -118,5 +115,115 @@ describe("AudioContextProvider.destroy()", () => {
     expect(created).toHaveLength(2);
     expect(created[0].close).not.toHaveBeenCalled();
     expect(provider.get()).toBe(created[1]);
+  });
+});
+
+describe("AudioContextProvider state tracking", () => {
+  let name = 0;
+  let instName;
+  let provider;
+
+  const setState = (ctx, state) => {
+    ctx.state = state;
+    ctx.onstatechange?.();
+  };
+
+  beforeEach(() => {
+    created = [];
+    vi.stubGlobal("AudioContext", FakeAudioContext);
+    instName = `acp-state-${++name}`;
+    provider = AudioContextProvider.getInstance(instName);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    releaseInstances(instName);
+  });
+
+  it("follows a context that runs, is suspended later and resumes", () => {
+    provider.init(48000);
+    const ctx = created[0];
+    expect(provider.isRunning()).toBe(true);
+    expect(provider.isSuspended()).toBe(false);
+
+    setState(ctx, "suspended");
+    expect(provider.isRunning()).toBe(false);
+    expect(provider.isSuspended()).toBe(true);
+
+    setState(ctx, "running");
+    expect(provider.isRunning()).toBe(true);
+    expect(provider.isSuspended()).toBe(false);
+  });
+
+  it("reads an interrupted context as neither running nor suspended", () => {
+    provider.init(48000);
+    setState(created[0], "interrupted");
+
+    expect(provider.isRunning()).toBe(false);
+    expect(provider.isSuspended()).toBe(false);
+  });
+
+  it("reports false for both without a context", () => {
+    expect(provider.isRunning()).toBe(false);
+    expect(provider.isSuspended()).toBe(false);
+  });
+
+  it("calls onStateChange subscribers on every change until unsubscribed", () => {
+    provider.init(48000);
+    const ctx = created[0];
+    const a = vi.fn();
+    const b = vi.fn();
+    provider.onStateChange(a);
+    const offB = provider.onStateChange(b);
+
+    setState(ctx, "suspended");
+    setState(ctx, "running");
+    expect(a).toHaveBeenCalledTimes(2);
+    expect(a).toHaveBeenCalledWith(ctx);
+    expect(b).toHaveBeenCalledTimes(2);
+
+    offB();
+    setState(ctx, "suspended");
+    expect(a).toHaveBeenCalledTimes(3);
+    expect(b).toHaveBeenCalledTimes(2);
+  });
+
+  it("applies subscribers registered before close() to the next context", () => {
+    provider.init(48000);
+    const cb = vi.fn();
+    provider.onStateChange(cb);
+
+    provider.close();
+    provider.init(48000);
+    const next = created[1];
+    setState(next, "suspended");
+
+    expect(cb).toHaveBeenCalledTimes(1);
+    expect(cb).toHaveBeenCalledWith(next);
+  });
+
+  it("drops the subscribers on destroy()", () => {
+    provider.init(48000);
+    const cb = vi.fn();
+    provider.onStateChange(cb);
+
+    provider.destroy();
+    provider.init(48000);
+    setState(created[1], "suspended");
+
+    expect(cb).not.toHaveBeenCalled();
+  });
+
+  it("resumes an existing suspended context on init(), not an interrupted one", () => {
+    provider.init(48000);
+    const ctx = created[0];
+
+    setState(ctx, "suspended");
+    provider.init(48000);
+    expect(ctx.resume).toHaveBeenCalledTimes(1);
+
+    setState(ctx, "interrupted");
+    provider.init(48000);
+    expect(ctx.resume).toHaveBeenCalledTimes(1);
   });
 });
