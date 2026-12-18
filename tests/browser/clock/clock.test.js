@@ -11,7 +11,8 @@ import { isSharedArrayBufferSupported } from "@/shared/shared-buffer";
 //   otherwise;
 // - a lowered latency moves the position once;
 // - after a gap in the main thread's ticks the position moves to the target
-//   latency, not by the time of the gap.
+//   latency, not by the time of the gap;
+// - without an audio worklet the main thread drives for the whole playback.
 //
 // Runs on a real AudioContext and AudioWorklet, without a stream: the test
 // stands in for the decoders by publishing the newest video timestamp.
@@ -370,5 +371,93 @@ describe("one clock driver; a lowered latency moves the position once", () => {
     }
     expect(waited).toBe(false);
     expect(live._state.isWaitingForData()).toBe(false);
+  });
+});
+
+// Works with a blocked and with a running context and does not click, so
+// its place in the file does not matter.
+describe("no audio worklet: the main thread drives video", () => {
+  let workletOwner, workletDescriptor;
+
+  beforeEach(async () => {
+    // a context without audioWorklet, as in a browser that lacks it
+    workletOwner = AudioContext.prototype;
+    while (
+      workletOwner &&
+      !Object.getOwnPropertyDescriptor(workletOwner, "audioWorklet")
+    ) {
+      workletOwner = Object.getPrototypeOf(workletOwner);
+    }
+    expect(workletOwner).toBeTruthy();
+    workletDescriptor = Object.getOwnPropertyDescriptor(
+      workletOwner,
+      "audioWorklet",
+    );
+    Object.defineProperty(workletOwner, "audioWorklet", {
+      get: () => undefined,
+      configurable: true,
+    });
+
+    feedExtraMs = 0;
+    container = document.createElement("div");
+    container.style.cssText = "width:640px;height:360px";
+    document.body.appendChild(container);
+    player = new Nimio({
+      instanceName: `clock-${++instCounter}`,
+      container,
+      streamUrl: "wss://127.0.0.1:1/live/stream",
+      autoplay: false,
+      latency: LATENCY_MS,
+    });
+    live = player._livePlayer;
+
+    live._state.start();
+    live._state.setPlaybackStartTsUs(START_US);
+    // a stream without audio whose idle worklet node cannot be created
+    await live._startNoAudioMode();
+    expect(live._audioNode).toBeFalsy();
+    expect(live._noAudio).toBe(true);
+  });
+
+  afterEach(() => {
+    try {
+      clearInterval(feed);
+      player?.destroy();
+      container?.remove();
+    } finally {
+      // a failed test must not leave later files without audioWorklet
+      if (workletDescriptor) {
+        Object.defineProperty(workletOwner, "audioWorklet", workletDescriptor);
+      }
+    }
+  });
+
+  it("the test's context has no audioWorklet", async () => {
+    const ctx = new AudioContext();
+    try {
+      expect(ctx.audioWorklet).toBeUndefined();
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  it("the clock moves at the playback rate and frames are drawn", async () => {
+    feed = feedVideo(LATENCY_MS + 100);
+    const frame = { close() {} };
+    let drawn = 0;
+    live._videoBuffer.popFrameForTime = () => frame;
+    live._ui.drawFrame = () => drawn++;
+    // The first frame's playback-start event is left out: the UI answers it
+    // by starting its picture-in-picture capture, which is not under test.
+    live._playbackStarted = true;
+    startRenderLoop();
+
+    await expect.poll(() => live._state.getCurrentTsSmp()).toBeGreaterThan(0);
+    const rate = await measureRate(1000);
+
+    expect(live._state.getClockDriver()).toBe(0);
+    expect(rate).toBeGreaterThan(0.8);
+    expect(rate).toBeLessThan(1.2);
+    expect(drawn).toBeGreaterThan(0);
   });
 });

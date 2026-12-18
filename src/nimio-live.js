@@ -689,9 +689,10 @@ export class NimioLive {
     }
 
     requestAnimationFrame(() => this._renderVideoFrame(gen));
-    if (null === this._audioWorkletReady || 0 === this._playbackStartTsUs) {
-      return true;
-    }
+    if (0 === this._playbackStartTsUs) return true;
+    // Video waits until the audio worklet set-up has begun. In no-audio
+    // state without one it will not begin, so the main thread drives.
+    if (null === this._audioWorkletReady && !this._noAudio) return true;
 
     // The main thread moves the playback clock until the audio worklet
     // can; from then on this loop only reads the position.
@@ -1301,19 +1302,23 @@ export class NimioLive {
   // on both, and on every tick of the render loop. A node that drives while
   // its context is not running cannot advance the position: the main thread
   // takes the clock back, and the node gets it again when the context runs
-  // (the alive report is once per node and stays valid). The main thread is
-  // the only writer of the driver slot; this check writes it only on a
-  // change.
+  // (the alive report is once per node and stays valid). The same holds for
+  // a slot that names a node the engine no longer has, or one that was
+  // replaced: that node cannot drive, whatever its context does. The main
+  // thread is the only writer of the driver slot; this check writes it only
+  // on a change.
   _checkClockDriver() {
     const running = this._audioCtxProvider.isRunning();
-    if (this._state.getClockDriver() !== 0) {
-      if (!running) {
-        this._logger.debug(
-          "Audio context is not running, the main thread takes the clock",
-        );
-        this._state.setClockDriver(0);
-      }
-      return;
+    const driver = this._state.getClockDriver();
+    if (driver !== 0) {
+      const current = !!this._audioNode && driver === this._audioNodeId;
+      if (running && current) return;
+      this._logger.debug(
+        current
+          ? "Audio context is not running, the main thread takes the clock"
+          : `Audio node ${driver} is gone, the main thread takes the clock`,
+      );
+      this._state.setClockDriver(0);
     }
 
     if (!this._audioNode || !this._audioNodeAlive) return;

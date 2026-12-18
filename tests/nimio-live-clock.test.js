@@ -60,14 +60,14 @@ describe("NimioLive gives the clock to the audio worklet", () => {
     expect(live._state.getClockDriver()).toBe(0);
   });
 
-  it("leaves a driver slot that already names a node", () => {
+  it("leaves a driver slot that names the current node", () => {
     const live = createEngine({ alive: true, running: true });
-    live._state.setClockDriver(9);
+    live._state.setClockDriver(NODE);
     const write = vi.spyOn(live._state, "setClockDriver");
 
     live._checkClockDriver();
 
-    expect(live._state.getClockDriver()).toBe(9);
+    expect(live._state.getClockDriver()).toBe(NODE);
     expect(write).not.toHaveBeenCalled();
   });
 
@@ -111,9 +111,9 @@ describe("NimioLive resyncs a stale position before it gives the clock", () => {
     }
   });
 
-  it("no call when the slot already names a node", () => {
+  it("no call when the slot already names the current node", () => {
     const live = createEngine({ alive: true, running: true });
-    live._state.setClockDriver(9);
+    live._state.setClockDriver(NODE);
 
     live._checkClockDriver();
 
@@ -216,6 +216,51 @@ describe("NimioLive takes the clock back", () => {
     live._checkClockDriver();
 
     expect(live._state.getClockDriver()).toBe(0);
+  });
+
+  // A node that is gone or was replaced cannot drive, whatever its context
+  // does: the slot must not keep naming it while the context runs.
+  it("the slot names a node the engine no longer has and the context runs: the clock is taken back", () => {
+    const live = createEngine({ node: false, running: true });
+    live._state.setClockDriver(NODE);
+
+    live._checkClockDriver();
+
+    expect(live._state.getClockDriver()).toBe(0);
+    expect(live._latencyCtrl.releaseClock).not.toHaveBeenCalled();
+  });
+
+  it("the slot names a replaced node, the new one is not alive yet: the main thread drives", () => {
+    const live = createEngine({ running: true });
+    live._state.setClockDriver(9);
+
+    live._checkClockDriver();
+
+    expect(live._state.getClockDriver()).toBe(0);
+    expect(live._latencyCtrl.releaseClock).not.toHaveBeenCalled();
+  });
+
+  it("the slot names a replaced node, the new one is alive: the new node gets the clock", () => {
+    const live = createEngine({ alive: true, running: true });
+    live._state.setClockDriver(9);
+    const write = vi.spyOn(live._state, "setClockDriver");
+
+    live._checkClockDriver();
+
+    expect(live._state.getClockDriver()).toBe(NODE);
+    expect(write.mock.calls).toEqual([[0], [NODE]]);
+    expect(live._latencyCtrl.releaseClock).toHaveBeenCalledTimes(1);
+  });
+
+  it("a stale slot is cleared once across repeated checks", () => {
+    const live = createEngine({ node: false, running: true });
+    live._state.setClockDriver(NODE);
+    const write = vi.spyOn(live._state, "setClockDriver");
+
+    live._checkClockDriver();
+    live._checkClockDriver();
+
+    expect(write).toHaveBeenCalledTimes(1);
   });
 
   it("the slot is 0, no node, the context is not running: nothing is written", () => {

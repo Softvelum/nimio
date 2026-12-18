@@ -43,6 +43,25 @@ describe("LatencyController.setParams()", () => {
     expect(state.getCurrentTsSmp()).toBe(2000 * SMP_PER_MS);
   });
 
+  it("a latency decrease smaller than one frame still moves the position by the difference", () => {
+    const ctrl = createController(state);
+    ctrl.checkStateAndLoadCurrentTsUs();
+
+    ctrl.setParams({ latency: 2980 });
+
+    expect(state.getCurrentTsSmp()).toBe(20 * SMP_PER_MS);
+  });
+
+  it("a second latency decrease right after the first moves the position too", () => {
+    const ctrl = createController(state);
+    ctrl.checkStateAndLoadCurrentTsUs();
+
+    ctrl.setParams({ latency: 1000 });
+    ctrl.setParams({ latency: 300 });
+
+    expect(state.getCurrentTsSmp()).toBe(2700 * SMP_PER_MS);
+  });
+
   it("seek: false takes the new start level and does not move the position", () => {
     // 2 s buffered: below the start level of 3000 ms, above that of 1000 ms
     state.setVideoLatestTsUs(START_US + 2_000_000);
@@ -631,7 +650,7 @@ describe("LatencyController after a gap", () => {
     expect(positionMs()).toBeGreaterThan(4000 + (now - resyncAt));
   });
 
-  it("in sync mode a long gap adds the elapsed time, as before", () => {
+  it("in sync mode a long gap adds the elapsed time when the data covers it", () => {
     setAvailableMs(7000);
     const ctrl = syncCtrl();
     ctrl.incCurrentVideoTime(1); // the take
@@ -639,6 +658,176 @@ describe("LatencyController after a gap", () => {
     ctrl.incCurrentVideoTime(1);
 
     expect(positionMs()).toBe(5000);
+  });
+
+  it("in sync mode a long gap never moves the position past the newest data", () => {
+    setAvailableMs(4000); // the stream stalled during the gap
+    const ctrl = syncCtrl();
+    ctrl.incCurrentVideoTime(1); // the take
+    now += 10_000;
+    ctrl.incCurrentVideoTime(1);
+
+    expect(positionMs()).toBe(4000);
+    expect(ctrl.availableMs("video")).toBe(0);
+
+    now += 20;
+    ctrl.incCurrentVideoTime(1); // out of data: playback waits
+    expect(state.isWaitingForData()).toBe(true);
+    expect(positionMs()).toBe(4000);
+  });
+
+  it.each([
+    ["in sync mode", () => syncCtrl()],
+    ["without sync mode", () => create()],
+  ])("%s a step shorter than a gap stops at the newest data too", (_, make) => {
+    setAvailableMs(600);
+    const ctrl = make();
+    ctrl.incCurrentVideoTime(1); // the take
+    now += 1000;
+    ctrl.incCurrentVideoTime(1);
+
+    expect(positionMs()).toBe(600);
+    expect(ctrl.availableMs("video")).toBe(0);
+  });
+
+  it.each([
+    ["in sync mode", () => syncCtrl()],
+    ["without sync mode", () => create()],
+  ])("%s a step that the data covers is added whole", (_, make) => {
+    setAvailableMs(600);
+    const ctrl = make();
+    ctrl.incCurrentVideoTime(1); // the take
+    now += 500;
+    ctrl.incCurrentVideoTime(1);
+
+    expect(positionMs()).toBe(500);
+  });
+
+  // The main thread also drives with audio, while the context is blocked.
+  it("with audio a step stops at the newest audio data when video has more", () => {
+    setAvailableMs(4000);
+    state.setAudioLatestTsUs(START_US + 600_000);
+    const ctrl = create({ audio: true });
+    ctrl.incCurrentVideoTime(1); // the take
+    now += 1000;
+    ctrl.incCurrentVideoTime(1);
+
+    expect(positionMs()).toBe(600);
+    expect(ctrl.availableMs("audio")).toBe(0);
+  });
+
+  it("a step at another rate stops at the newest data too", () => {
+    setAvailableMs(600);
+    const ctrl = create();
+    ctrl.incCurrentVideoTime(1.25); // the take
+
+    now += 900; // 1125 ms of stream time at this rate
+    ctrl.incCurrentVideoTime(1.25);
+
+    expect(positionMs()).toBe(600);
+  });
+
+  describe("start-up steering after a stalled tick", () => {
+    // Latency 300 ms: the start-up seek fires when the buffer is more than
+    // 300 ms above it. The meter's newest sample is taken before the step.
+    const lowLatency = (extra) => {
+      const ctrl = createController(state, 300, extra);
+      ctrl._getCurTimeMs = () => now;
+      return ctrl;
+    };
+
+    it("does not seek past the newest data when the step used the buffer up", () => {
+      setAvailableMs(900);
+      const ctrl = lowLatency();
+      ctrl.incCurrentVideoTime(1); // the take
+      now += 20;
+      ctrl.incCurrentVideoTime(1); // the steering starts to wait for a seek
+      now += 950; // a stalled tick, shorter than a gap
+      ctrl.incCurrentVideoTime(1);
+
+      expect(positionMs()).toBe(900);
+    });
+
+    it("still steers by the lowest recent level when that is below what is buffered now", () => {
+      setAvailableMs(400);
+      const ctrl = lowLatency();
+      ctrl.incCurrentVideoTime(1); // the take
+      now += 20;
+      ctrl.incCurrentVideoTime(1);
+      setAvailableMs(2000); // a burst of data
+      now += 120;
+      ctrl.incCurrentVideoTime(1);
+      now += 120;
+      ctrl.incCurrentVideoTime(1);
+
+      // the level was 400 ms a moment ago: no seek on one burst
+      expect(positionMs()).toBe(260);
+    });
+
+    it("seeks by what is left above the latency after the step", () => {
+      setAvailableMs(2000);
+      const ctrl = lowLatency();
+      ctrl.incCurrentVideoTime(1); // the take
+      now += 20;
+      ctrl.incCurrentVideoTime(1);
+      now += 500;
+      ctrl.incCurrentVideoTime(1);
+
+      // 520 by the steps, then 1180 by the seek: 300 ms stay buffered
+      expect(positionMs()).toBe(1700);
+      expect(ctrl.availableMs("video")).toBe(300);
+    });
+
+    it("with audio seeks by what is left of the audio above the latency after the step", () => {
+      setAvailableMs(5000);
+      state.setAudioLatestTsUs(START_US + 2_000_000);
+      const ctrl = lowLatency({ audio: true });
+      ctrl.incCurrentVideoTime(1); // the take
+      now += 20;
+      ctrl.incCurrentVideoTime(1);
+      now += 500;
+      ctrl.incCurrentVideoTime(1);
+
+      // 520 by the steps, then 1180 by the seek: 300 ms of audio stay buffered
+      expect(positionMs()).toBe(1700);
+      expect(ctrl.availableMs("audio")).toBe(300);
+    });
+
+    it("during the warm-up steers by the short window, which has forgotten an older low level", () => {
+      setAvailableMs(400);
+      const ctrl = lowLatency();
+      ctrl.incCurrentVideoTime(1); // the take, 400 ms buffered
+      for (let i = 0; i < 5; i++) {
+        now += 100;
+        setAvailableMs(positionMs() + 2000); // a burst
+        ctrl.incCurrentVideoTime(1);
+      }
+
+      // 500 by the steps, then 1600 by the start-up seek: 300 ms stay buffered
+      expect(positionMs()).toBe(2100);
+      expect(ctrl.availableMs("video")).toBe(300);
+    });
+
+    it("after the warm-up a seek on a stalled tick stops at the latency too", () => {
+      const ctrl = lowLatency({ adjustMethod: "seek" });
+      // render-loop callbacks 100 ms apart with the newest data aheadMs ahead
+      const play = (ticks, aheadMs) => {
+        for (let i = 0; i < ticks; i++) {
+          setAvailableMs(positionMs() + aheadMs);
+          ctrl.incCurrentVideoTime(1);
+          now += 100;
+        }
+      };
+      play(36, 300); // the warm-up: the latency is kept
+      play(16, 2000); // a burst: the long window fills with 2000 ms
+      expect(positionMs()).toBe(5100); // no seek yet
+      now += 850; // a stalled tick, no new data
+      ctrl.incCurrentVideoTime(1);
+
+      // 1900 ms were buffered: a step of 950 ms leaves 950, the seek keeps 300
+      expect(ctrl.availableMs("video")).toBe(300);
+      expect(positionMs()).toBe(5100 + 950 + 650);
+    });
   });
 
   it("a node's controller adds the elapsed time after a long gap and never resyncs", () => {
@@ -935,5 +1124,44 @@ describe("LatencyController after a gap", () => {
 
     expect(state.isWaitingForData()).toBe(false);
     expect(positionMs()).toBe(before + 10);
+  });
+});
+
+describe("LatencyController: a latency decrease and the seek interval", () => {
+  let state;
+  let now;
+
+  beforeEach(() => {
+    now = 1000;
+    state = new StateManager(createSharedBuffer(SLOTS * 4));
+    state.setPlaybackStartTsUs(START_US);
+    state.setWaitingForData(false);
+  });
+
+  const positionMs = () => state.getCurrentTsSmp() / SMP_PER_MS;
+  const setAvailableMs = (ms) => state.setVideoLatestTsUs(START_US + ms * 1000);
+
+  it("a decrease that leaves exactly the new latency buffered does not undo the last seek's interval", () => {
+    setAvailableMs(2000);
+    const ctrl = createController(state);
+    ctrl._getCurTimeMs = () => now;
+    ctrl.incCurrentVideoTime(1); // the take
+    ctrl.setParams({ latency: 1000 }); // a seek by 1000 ms: 1000 ms buffered
+    now += 200;
+    ctrl.incCurrentVideoTime(1); // 800 ms buffered
+    expect(positionMs()).toBe(1200);
+
+    ctrl.setParams({ latency: 800 }); // nothing above the new latency
+    expect(positionMs()).toBe(1200);
+
+    // a burst during the start-up: the last seek was 200 ms ago, so the
+    // start-up seek may not fire
+    for (let i = 0; i < 6; i++) {
+      setAvailableMs(positionMs() + 3000);
+      now += 100;
+      ctrl.incCurrentVideoTime(1);
+    }
+
+    expect(positionMs()).toBe(1800);
   });
 });

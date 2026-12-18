@@ -11,6 +11,7 @@ function createRenderer() {
   const frame = { close: vi.fn() };
   live._logger = { error: vi.fn(), debug: vi.fn() };
   live._noVideo = false;
+  live._noAudio = false;
   live._state = {
     isPlaying: () => !flags.stopped,
     isStopped: () => flags.stopped,
@@ -197,5 +198,53 @@ describe("NimioLive render loop and the clock driver", () => {
     live._renderVideoFrame(0);
 
     expect(live._latencyCtrl.incCurrentVideoTime).not.toHaveBeenCalled();
+  });
+
+  it("no worklet, no-audio state: the main thread moves the clock and the frame is drawn", () => {
+    const { live, frame } = createRenderer();
+    live._audioWorkletReady = null;
+    live._noAudio = true;
+
+    live._renderVideoFrame(0);
+
+    expect(live._latencyCtrl.incCurrentVideoTime).toHaveBeenCalledWith(1);
+    expect(live._ui.drawFrame).toHaveBeenCalledWith(frame, false);
+    expect(frame.close).toHaveBeenCalledTimes(1);
+  });
+
+  it("no worklet, audio still expected: the loop waits and schedules the next frame", () => {
+    const { live } = createRenderer();
+    live._audioWorkletReady = null;
+
+    live._renderVideoFrame(0);
+
+    expect(requestAnimationFrame).toHaveBeenCalledTimes(1);
+    expect(live._checkClockDriver).not.toHaveBeenCalled();
+    expect(live._latencyCtrl.incCurrentVideoTime).not.toHaveBeenCalled();
+  });
+
+  it("no playback start: the loop waits, in no-audio state without a worklet too", () => {
+    const { live } = createRenderer();
+    live._audioWorkletReady = null;
+    live._noAudio = true;
+    live._playbackStartTsUs = 0;
+
+    live._renderVideoFrame(0);
+
+    expect(requestAnimationFrame).toHaveBeenCalledTimes(1);
+    expect(live._latencyCtrl.incCurrentVideoTime).not.toHaveBeenCalled();
+  });
+
+  it("no worklet, no-audio state: the hand-over check still runs first", () => {
+    const { live } = createRenderer();
+    live._audioWorkletReady = null;
+    live._noAudio = true;
+
+    live._renderVideoFrame(0);
+
+    expect(live._checkClockDriver).toHaveBeenCalledTimes(1);
+    expect(live._checkClockDriver.mock.invocationCallOrder[0]).toBeLessThan(
+      live._latencyCtrl.incCurrentVideoTime.mock.invocationCallOrder[0],
+    );
   });
 });

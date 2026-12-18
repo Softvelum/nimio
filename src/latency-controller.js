@@ -40,7 +40,8 @@ export class LatencyController {
     this._minSeekIntervalMs = 3000; // don't seek more frequently
     // The render loop that ticks the main thread's controller stops in a
     // hidden tab: after a longer time without a tick the position is
-    // resynced to the newest data in place of adding the elapsed time.
+    // resynced to the newest data in place of adding the elapsed time. Sync
+    // mode has no resync: its policy corrects the position.
     this._gapMs = 1000;
 
     this._getCurTimeMs = currentTimeGetterMs();
@@ -144,6 +145,9 @@ export class LatencyController {
     if (prevVideoTime === 0) return this._curTsUs;
 
     let timeUsPast = (now - prevVideoTime) * speed * 1000;
+    // A step never passes the newest data: the time since the last callback
+    // may be more than what is buffered.
+    timeUsPast = Math.min(timeUsPast, this._availableUs);
     this._moveCurrentPosition(timeUsPast);
 
     if (!this._handleDiscontinuity()) {
@@ -434,7 +438,12 @@ export class LatencyController {
     this._updateBufferLevels(now);
 
     const age = now - this._startTimeMs;
-    const bufMin = age < this._warmupMs ? this._shortB : this._longB;
+    // The meter's newest sample was taken before this tick's step, so the
+    // level is capped at what is buffered now.
+    const bufMin = Math.min(
+      age < this._warmupMs ? this._shortB : this._longB,
+      this._availableUs / 1000,
+    );
     const deltaMs = bufMin - this._latencyMs;
     // const stable = Math.abs(bufMin - bufEma) < (this._latencyMs * 0.1);
 

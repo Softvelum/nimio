@@ -20,11 +20,13 @@ export const NimioSyncMode = {
 
   _applySyncModeParams() {
     let smParams = this._syncModeParams;
-    if (!smParams.inited || smParams.applied || !this._audioNode) {
-      return;
-    }
+    if (!smParams.inited || smParams.applied) return;
 
+    // The engine's controller drives the clock while no worklet does, so it
+    // gets the offset without waiting for a node.
     this._latencyCtrl.syncModePtsOffset = smParams.ptsOffsetMs;
+    if (!this._audioNode) return;
+
     this._audioNode.port.postMessage({
       type: "sync-mode-params",
       ptsOffsetMs: smParams.ptsOffsetMs,
