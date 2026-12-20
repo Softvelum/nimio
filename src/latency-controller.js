@@ -206,10 +206,19 @@ export class LatencyController {
     this._minThreshUs = 50_000; // 50ms
 
     if (lDiff < 0 && seek) {
+      // No tick may have run yet, or the position has moved since the last
+      // one: the buffer is measured from where the clock is now.
+      this.getCurrentTsUs();
       this._calculateAvailable();
-      const now = this._getCurTimeMs();
-      this._lastSeekTime = -this._minSeekIntervalMs;
-      this._seek(true, -lDiff, this._availableUs / 1000, now);
+      // The seek only skips what is buffered above the new latency. With
+      // nothing buffered, as on a stopped player, the clock stays in place.
+      const availMs = this._availableUs / 1000;
+      const deltaMs = Math.min(-lDiff, availMs - latency);
+      if (deltaMs > 0) {
+        const now = this._getCurTimeMs();
+        this._lastSeekTime = -this._minSeekIntervalMs;
+        this._seek(true, deltaMs, availMs, now);
+      }
     }
   }
 

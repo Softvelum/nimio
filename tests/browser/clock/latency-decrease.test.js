@@ -105,7 +105,9 @@ describe("a lowered latency moves the playback position once", () => {
     // what a started playback has in place before the first frame is shown
     live._state.start();
     live._state.setPlaybackStartTsUs(START_US);
-    await live._initAudioProcessor(48000, 1, true);
+    // a stream without audio: the idle worklet node comes with audio switched
+    // off, so the buffer is what the video feed below publishes
+    await live._startNoAudioMode();
     expect(live._audioNode).toBeTruthy();
   });
 

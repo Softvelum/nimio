@@ -30,6 +30,7 @@ import { AdvertizerEvaluator } from "./advertizer/evaluator";
 import { VUMeterService } from "./vumeter/service";
 import { AudioController } from "./audio/controller";
 import { MediaGrabber } from "./grabber";
+import { MIN_LATENCY } from "./player-config";
 
 export class NimioLive {
   constructor(instanceName, ui, config) {
@@ -287,12 +288,15 @@ export class NimioLive {
     if (this._ui || this._destroyed) return false;
 
     if (!params) params = { latency: 0 };
-    let latencyMs = params.latency * 1000;
+    // no latency or 0 means "keep the current one"
+    const givenMs = params.latency * 1000;
+    let latencyMs = givenMs > 0 ? this._atLeastMinLatency(givenMs) : givenMs;
     if (
       latencyMs > 0 &&
       !this._config.syncBuffer &&
       this._config.latency !== latencyMs
     ) {
+      if (latencyMs !== givenMs) this._warnLatencyRaised();
       params.latency = latencyMs;
       if (this._config.latencyTolerance > 0) {
         let tolerDiff = this._config.latencyTolerance - this._config.latency;
@@ -413,12 +417,17 @@ export class NimioLive {
   }
 
   goto(latencySec) {
-    if (!latencySec) return false;
+    // zero, negative, infinite or not a number: no tolerance is computed
+    // from it
+    if (!(latencySec > 0 && isFinite(latencySec))) return false;
+    if (this._destroyed) return false;
 
-    let latencyMs = latencySec * 1000;
+    const givenMs = latencySec * 1000;
+    let latencyMs = this._atLeastMinLatency(givenMs);
     if (this._config.syncBuffer > 0 || this._config.latency === latencyMs) {
       return false;
     }
+    if (latencyMs !== givenMs) this._warnLatencyRaised();
 
     let params = { latency: latencyMs };
     if (this._config.latencyTolerance > 0) {
@@ -468,8 +477,16 @@ export class NimioLive {
   setParameters(params) {
     if (this._destroyed) return;
 
-    let latencyParams = { count: 0 };
+    // The tolerance is checked against the latency, so the latency of the
+    // same call is applied first, whatever the order of the keys.
+    let names = [];
     for (let p in params) {
+      if (p === "latency") names.unshift(p);
+      else names.push(p);
+    }
+
+    let latencyParams = { count: 0 };
+    for (let p of names) {
       switch (p) {
         case "latency":
           if (this._config.syncBuffer > 0) {
@@ -479,11 +496,21 @@ export class NimioLive {
             break;
           }
           let latency = parseInt(params.latency);
-          if (isNaN(latency) || latency < 0) {
+          if (isNaN(latency) || this._isNegative(params.latency)) {
             this._logger.error(
               "Latency parameter isn't a number or is negative. Skipping.",
             );
             break;
+          }
+          if (latency === 0) {
+            // 0 means "keep the current latency", as in goto() and attach().
+            // Raised to the minimum it would be a decrease nobody asked for.
+            this._logger.warn("Latency parameter is 0. Skipping.");
+            break;
+          }
+          if (latency < MIN_LATENCY) {
+            this._warnLatencyRaised();
+            latency = MIN_LATENCY;
           }
           if (latency !== this._config.latency) {
             latencyParams.prevLatency = this._config.latency;
@@ -501,21 +528,22 @@ export class NimioLive {
           }
 
           let latencyTolerance = parseInt(params.latencyTolerance);
-          if (isNaN(latencyTolerance) || latencyTolerance < 0) {
+          if (
+            isNaN(latencyTolerance) ||
+            this._isNegative(params.latencyTolerance)
+          ) {
             this._logger.error(
               "Latency tolerance isn\'t a number or is negative. Skipping.",
             );
             break;
           }
 
-          if (
-            latencyTolerance > 0 &&
-            latencyTolerance < this._config.latency + 50
-          ) {
+          const away = this._awayFromLatency(latencyTolerance);
+          if (away !== latencyTolerance) {
             this._logger.warn(
-              `Latency tolerance can't be less or too close to the latency parameter. Automatically adjusting latency tolerance to ${this._config.latency + 50}`,
+              `Latency tolerance can't be less or too close to the latency parameter. Automatically adjusting latency tolerance to ${away}`,
             );
-            latencyTolerance = this._config.latency + 50;
+            latencyTolerance = away;
           }
 
           if (latencyTolerance !== this._config.latencyTolerance) {
@@ -530,6 +558,20 @@ export class NimioLive {
           );
           break;
       }
+    }
+    if (
+      latencyParams.latency > 0 &&
+      latencyParams.latencyTolerance === undefined &&
+      this._config.latencyTolerance > 0
+    ) {
+      // The latency controller keeps the tolerance as a distance from the
+      // latency, so it needs the tolerance again with a new latency. The
+      // new latency may have reached it: the tolerance then follows, with
+      // no warning, because the caller gave none.
+      this._config.latencyTolerance = this._awayFromLatency(
+        this._config.latencyTolerance,
+      );
+      latencyParams.latencyTolerance = this._config.latencyTolerance;
     }
     if (latencyParams.count > 0) {
       this._updateLatencyParams(latencyParams);
@@ -570,6 +612,32 @@ export class NimioLive {
     // }
     // TODO: complete implementation of this method
     return 0;
+  }
+
+  // Two checks: parseInt() turns -0.5 into -0, which is not below zero,
+  // and parseFloat() does the same with "-0x10", which parseInt() reads
+  // as -16.
+  _isNegative(value) {
+    return parseInt(value) < 0 || parseFloat(value) < 0;
+  }
+
+  // A tolerance that is set (0 means not set) stays at least 50 ms above the
+  // latency.
+  _awayFromLatency(latencyTolerance) {
+    const min = this._config.latency + 50;
+    return latencyTolerance > 0 && latencyTolerance < min
+      ? min
+      : latencyTolerance;
+  }
+
+  _atLeastMinLatency(latencyMs) {
+    return latencyMs >= 0 && latencyMs < MIN_LATENCY ? MIN_LATENCY : latencyMs;
+  }
+
+  _warnLatencyRaised() {
+    this._logger.warn(
+      `Latency parameter can't be less than ${MIN_LATENCY} ms. Automatically adjusting latency to ${MIN_LATENCY}`,
+    );
   }
 
   _attachUI(ui, { idle = false } = {}) {
