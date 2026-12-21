@@ -7,20 +7,23 @@ import { MODE } from "@/shared/values";
 // the popped frame must still be closed and nothing must touch a cleared UI.
 function createRenderer() {
   const live = Object.create(NimioLive.prototype);
-  const flags = { stopped: false };
+  const flags = { stopped: false, driver: 0 };
   const frame = { close: vi.fn() };
   live._logger = { error: vi.fn(), debug: vi.fn() };
   live._noVideo = false;
+  live._noAudio = false;
   live._state = {
     isPlaying: () => !flags.stopped,
     isStopped: () => flags.stopped,
+    getClockDriver: () => flags.driver,
   };
   live._audioWorkletReady = true;
   live._playbackStartTsUs = 1;
   live._speed = 1;
-  live._audioCtxProvider = { isSuspended: () => true };
+  live._checkClockDriver = vi.fn();
   live._latencyCtrl = {
-    incCurrentVideoTime: () => 1000,
+    incCurrentVideoTime: vi.fn(() => 1000),
+    checkStateAndLoadCurrentTsUs: vi.fn(() => 1000),
     isPending: () => false,
   };
   live._updateBufferLevelMetrics = vi.fn();
@@ -149,5 +152,99 @@ describe("NimioLive first rendered frame", () => {
 
     expect(requestAnimationFrame).not.toHaveBeenCalled();
     expect(live._videoBuffer.popFrameForTime).not.toHaveBeenCalled();
+  });
+});
+
+// The render loop moves the clock only while the shared state names the main
+// thread as its driver; otherwise it reads the position the worklet moves.
+describe("NimioLive render loop and the clock driver", () => {
+  beforeEach(() => {
+    vi.stubGlobal("requestAnimationFrame", vi.fn());
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("the main thread drives: the loop moves the clock", () => {
+    const { live } = createRenderer();
+
+    live._renderVideoFrame(0);
+
+    expect(live._latencyCtrl.incCurrentVideoTime).toHaveBeenCalledWith(1);
+    expect(
+      live._latencyCtrl.checkStateAndLoadCurrentTsUs,
+    ).not.toHaveBeenCalled();
+  });
+
+  it("a worklet node drives: the loop only reads the position", () => {
+    const { live, flags } = createRenderer();
+    flags.driver = 3;
+
+    live._renderVideoFrame(0);
+
+    expect(live._latencyCtrl.incCurrentVideoTime).not.toHaveBeenCalled();
+    expect(
+      live._latencyCtrl.checkStateAndLoadCurrentTsUs,
+    ).toHaveBeenCalledTimes(1);
+  });
+
+  it("checks for a hand-over before it reads who drives", () => {
+    const { live, flags } = createRenderer();
+    live._checkClockDriver = vi.fn(() => {
+      flags.driver = 3;
+    });
+
+    live._renderVideoFrame(0);
+
+    expect(live._latencyCtrl.incCurrentVideoTime).not.toHaveBeenCalled();
+  });
+
+  it("no worklet, no-audio state: the main thread moves the clock and the frame is drawn", () => {
+    const { live, frame } = createRenderer();
+    live._audioWorkletReady = null;
+    live._noAudio = true;
+
+    live._renderVideoFrame(0);
+
+    expect(live._latencyCtrl.incCurrentVideoTime).toHaveBeenCalledWith(1);
+    expect(live._ui.drawFrame).toHaveBeenCalledWith(frame, false);
+    expect(frame.close).toHaveBeenCalledTimes(1);
+  });
+
+  it("no worklet, audio still expected: the loop waits and schedules the next frame", () => {
+    const { live } = createRenderer();
+    live._audioWorkletReady = null;
+
+    live._renderVideoFrame(0);
+
+    expect(requestAnimationFrame).toHaveBeenCalledTimes(1);
+    expect(live._checkClockDriver).not.toHaveBeenCalled();
+    expect(live._latencyCtrl.incCurrentVideoTime).not.toHaveBeenCalled();
+  });
+
+  it("no playback start: the loop waits, in no-audio state without a worklet too", () => {
+    const { live } = createRenderer();
+    live._audioWorkletReady = null;
+    live._noAudio = true;
+    live._playbackStartTsUs = 0;
+
+    live._renderVideoFrame(0);
+
+    expect(requestAnimationFrame).toHaveBeenCalledTimes(1);
+    expect(live._latencyCtrl.incCurrentVideoTime).not.toHaveBeenCalled();
+  });
+
+  it("no worklet, no-audio state: the hand-over check still runs first", () => {
+    const { live } = createRenderer();
+    live._audioWorkletReady = null;
+    live._noAudio = true;
+
+    live._renderVideoFrame(0);
+
+    expect(live._checkClockDriver).toHaveBeenCalledTimes(1);
+    expect(live._checkClockDriver.mock.invocationCallOrder[0]).toBeLessThan(
+      live._latencyCtrl.incCurrentVideoTime.mock.invocationCallOrder[0],
+    );
   });
 });

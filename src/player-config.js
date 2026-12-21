@@ -37,7 +37,7 @@ const DEFAULTS = {
 };
 
 const REQUIRED_KEYS = ["streamUrl", "container"];
-const MIN_LATENCY = 100;
+export const MIN_LATENCY = 100;
 const DEFAULT_HLSJS_SOURCE_URL = "https://cdn.jsdelivr.net/npm/hls.js@1";
 
 function validateRequired(cfg) {
