@@ -160,9 +160,13 @@ export class LatencyController {
     return this._availableUs <= this._minThreshUs;
   }
 
+  // The engine and the audio worklet each hold a controller on the same
+  // shared position. Both take new thresholds; `seek: false` tells the one
+  // that does not move the clock to leave the position alone, so a lowered
+  // latency moves it once.
   setParams(params) {
     if (params.latency > 0) {
-      this._setLatency(params.latency);
+      this._setLatency(params.latency, params.seek !== false);
     }
     if (params.latencyTolerance > 0) {
       this._setLatencyDelta(params.latencyTolerance);
@@ -191,7 +195,7 @@ export class LatencyController {
     this._syncModePolicy.ptsOffset = val;
   }
 
-  _setLatency(latency) {
+  _setLatency(latency, seek = true) {
     let lDiff = 0;
     if (this._latencyMs > 0) {
       lDiff = latency - this._latencyMs;
@@ -201,11 +205,20 @@ export class LatencyController {
     this._startThreshUs = this._startingBufferLevel();
     this._minThreshUs = 50_000; // 50ms
 
-    if (lDiff < 0) {
+    if (lDiff < 0 && seek) {
+      // No tick may have run yet, or the position has moved since the last
+      // one: the buffer is measured from where the clock is now.
+      this.getCurrentTsUs();
       this._calculateAvailable();
-      const now = this._getCurTimeMs();
-      this._lastSeekTime = -this._minSeekIntervalMs;
-      this._seek(true, -lDiff, this._availableUs / 1000, now);
+      // The seek only skips what is buffered above the new latency. With
+      // nothing buffered, as on a stopped player, the clock stays in place.
+      const availMs = this._availableUs / 1000;
+      const deltaMs = Math.min(-lDiff, availMs - latency);
+      if (deltaMs > 0) {
+        const now = this._getCurTimeMs();
+        this._lastSeekTime = -this._minSeekIntervalMs;
+        this._seek(true, deltaMs, availMs, now);
+      }
     }
   }
 
