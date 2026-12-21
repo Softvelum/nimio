@@ -7,9 +7,10 @@ function installFakeNode(nodes, handlers = []) {
   vi.stubGlobal(
     "AudioWorkletNode",
     class {
-      constructor(ctx) {
+      constructor(ctx, name, options) {
         if (!ctx) throw new TypeError("null audio context");
         nodes.push(this);
+        this.options = options;
         this.port = {
           start: vi.fn(),
           postMessage: vi.fn(),
@@ -49,6 +50,7 @@ function createAudioEngine(ctx) {
     syncBuffer: 0,
   };
   live._audioInitGen = 0;
+  live._clockNodeSeq = 0;
   live._audioContext = null;
   live._audioNode = null;
   live._audioWorkletReady = null;
@@ -64,10 +66,17 @@ function createAudioEngine(ctx) {
   live._vuMeterSvc = { setAudioInfo: vi.fn(), isInitialized: () => false };
   live._workletLogReceiver = { add: vi.fn() };
   live._latencyCtrl = {};
+  live._clock = { driver: 0, running: false, onRunning: [] };
   live._state = {
     isShared: () => true,
     isStopped: () => false,
     setPlaybackStartTsUs: vi.fn(),
+    getClockDriver: () => live._clock.driver,
+    setClockDriver: (id) => (live._clock.driver = id),
+  };
+  live._audioCtxProvider = {
+    isRunning: () => live._clock.running,
+    onContextRunning: (cb) => live._clock.onRunning.push(cb),
   };
   live._advertizerEval = { hasPendingActions: () => false };
   live._syncModeParams = { inited: false };
@@ -168,12 +177,13 @@ describe("NimioLive audio initialisation after stop", () => {
     const init = live._initAudioProcessor(48000, 2);
     ctx.settle();
     await flush();
-    expect(handlers).toHaveLength(1); // the clock handshake is waiting
+    // the engine's alive listener, and the clock handshake that is waiting
+    expect(handlers).toHaveLength(2);
     const node = nodes[0];
 
     live._stopAudio(); // stop during the handshake
     for (let i = 0; i < 3; i++) {
-      handlers[0]({
+      handlers[1]({
         data: {
           aux: true,
           type: "clock-reply",
@@ -280,5 +290,117 @@ describe("NimioLive audio initialisation after stop", () => {
       data: { op: "rem" },
     });
     expect(node.port.removeEventListener).toHaveBeenCalled();
+  });
+});
+
+// Each node gets its own id, under which the shared state can name it as the
+// clock's driver, and the engine listens for its alive report.
+describe("NimioLive audio node and the clock driver", () => {
+  let nodes, handlers;
+  const clockId = (node) => node.options.processorOptions.clockId;
+  const send = (data) => handlers.forEach((h) => h({ data }));
+
+  async function initNode(live, ctx) {
+    const init = live._initAudioProcessor(48000, 2);
+    ctx.settle();
+    await init;
+  }
+
+  beforeEach(() => {
+    nodes = [];
+    handlers = [];
+    installFakeNode(nodes, handlers);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("a node gets a non-zero id; the next node gets another one", async () => {
+    const ctx = controllableContext();
+    const live = createAudioEngine(ctx);
+
+    await initNode(live, ctx);
+    live._stopAudio();
+    await initNode(live, ctx);
+
+    expect(nodes).toHaveLength(2);
+    expect(clockId(nodes[0])).toBeGreaterThan(0);
+    expect(clockId(nodes[1])).toBeGreaterThan(0);
+    expect(clockId(nodes[1])).not.toBe(clockId(nodes[0]));
+    expect(live._audioNodeId).toBe(clockId(nodes[1]));
+  });
+
+  it("the node's alive report gives it the clock when its context runs", async () => {
+    const ctx = controllableContext();
+    const live = createAudioEngine(ctx);
+    live._clock.running = true;
+    await initNode(live, ctx);
+    expect(live._clock.driver).toBe(0);
+
+    send({ type: "clock-alive", id: clockId(nodes[0]) });
+
+    expect(live._clock.driver).toBe(clockId(nodes[0]));
+  });
+
+  it("alive while the context is blocked: the clock is given when it starts running", async () => {
+    const ctx = controllableContext();
+    const live = createAudioEngine(ctx);
+    await initNode(live, ctx);
+
+    send({ type: "clock-alive", id: clockId(nodes[0]) });
+    expect(live._clock.driver).toBe(0);
+
+    live._clock.running = true;
+    live._clock.onRunning.forEach((cb) => cb());
+    expect(live._clock.driver).toBe(clockId(nodes[0]));
+  });
+
+  it("_stopAudio() forgets the node; a late alive report from it is ignored", async () => {
+    const ctx = controllableContext();
+    const live = createAudioEngine(ctx);
+    live._clock.running = true;
+    await initNode(live, ctx);
+    const id = clockId(nodes[0]);
+    send({ type: "clock-alive", id });
+    expect(live._audioNodeAlive).toBe(true);
+
+    live._stopAudio();
+    send({ type: "clock-alive", id });
+
+    expect(live._audioNodeId).toBe(0);
+    expect(live._audioNodeAlive).toBe(false);
+    expect(live._clock.driver).toBe(0);
+  });
+
+  // A dropped node must not keep the clock: its processor may be gone, and
+  // its successor could never take over.
+  it("_stopAudio() on the node that drives: the main thread drives again", async () => {
+    const ctx = controllableContext();
+    const live = createAudioEngine(ctx);
+    live._clock.running = true;
+    await initNode(live, ctx);
+    send({ type: "clock-alive", id: clockId(nodes[0]) });
+
+    live._stopAudio();
+
+    expect(live._clock.driver).toBe(0);
+  });
+
+  // No-audio mode replaced by real audio: the idle node is dropped while it
+  // drives, and the node created for the audio must get the clock.
+  it("a node that replaces a dropped driver takes the clock once it is alive", async () => {
+    const ctx = controllableContext();
+    const live = createAudioEngine(ctx);
+    live._clock.running = true;
+    await initNode(live, ctx);
+    send({ type: "clock-alive", id: clockId(nodes[0]) });
+    live._stopAudio();
+    await initNode(live, ctx);
+    expect(live._clock.driver).toBe(0);
+
+    send({ type: "clock-alive", id: clockId(nodes[1]) });
+
+    expect(live._clock.driver).toBe(clockId(nodes[1]));
   });
 });

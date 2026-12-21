@@ -30,6 +30,7 @@ import { AdvertizerEvaluator } from "./advertizer/evaluator";
 import { VUMeterService } from "./vumeter/service";
 import { AudioController } from "./audio/controller";
 import { MediaGrabber } from "./grabber";
+import { MIN_LATENCY } from "./player-config";
 
 export class NimioLive {
   constructor(instanceName, ui, config) {
@@ -100,6 +101,12 @@ export class NimioLive {
 
     this._audioWorkletReady = null;
     this._audioInitGen = 0; // bumped by _stopAudio() to cancel a pending init
+    // The id under which the shared state names the current audio node as
+    // the playback clock's driver (0: no node), and whether that node has
+    // reported that it processes audio.
+    this._clockNodeSeq = 0;
+    this._audioNodeId = 0;
+    this._audioNodeAlive = false;
     this._audioConfig = new AudioConfig(48000, 1, 1024); // default values
     this._audioCtxProvider = AudioContextProvider.getInstance(this._instName);
     this._audioCtrl = AudioController.getInstance(this._instName);
@@ -287,12 +294,15 @@ export class NimioLive {
     if (this._ui || this._destroyed) return false;
 
     if (!params) params = { latency: 0 };
-    let latencyMs = params.latency * 1000;
+    // no latency or 0 means "keep the current one"
+    const givenMs = params.latency * 1000;
+    let latencyMs = givenMs > 0 ? this._atLeastMinLatency(givenMs) : givenMs;
     if (
       latencyMs > 0 &&
       !this._config.syncBuffer &&
       this._config.latency !== latencyMs
     ) {
+      if (latencyMs !== givenMs) this._warnLatencyRaised();
       params.latency = latencyMs;
       if (this._config.latencyTolerance > 0) {
         let tolerDiff = this._config.latencyTolerance - this._config.latency;
@@ -413,12 +423,17 @@ export class NimioLive {
   }
 
   goto(latencySec) {
-    if (!latencySec) return false;
+    // zero, negative, infinite or not a number: no tolerance is computed
+    // from it
+    if (!(latencySec > 0 && isFinite(latencySec))) return false;
+    if (this._destroyed) return false;
 
-    let latencyMs = latencySec * 1000;
+    const givenMs = latencySec * 1000;
+    let latencyMs = this._atLeastMinLatency(givenMs);
     if (this._config.syncBuffer > 0 || this._config.latency === latencyMs) {
       return false;
     }
+    if (latencyMs !== givenMs) this._warnLatencyRaised();
 
     let params = { latency: latencyMs };
     if (this._config.latencyTolerance > 0) {
@@ -468,8 +483,16 @@ export class NimioLive {
   setParameters(params) {
     if (this._destroyed) return;
 
-    let latencyParams = { count: 0 };
+    // The tolerance is checked against the latency, so the latency of the
+    // same call is applied first, whatever the order of the keys.
+    let names = [];
     for (let p in params) {
+      if (p === "latency") names.unshift(p);
+      else names.push(p);
+    }
+
+    let latencyParams = { count: 0 };
+    for (let p of names) {
       switch (p) {
         case "latency":
           if (this._config.syncBuffer > 0) {
@@ -479,11 +502,21 @@ export class NimioLive {
             break;
           }
           let latency = parseInt(params.latency);
-          if (isNaN(latency) || latency < 0) {
+          if (isNaN(latency) || this._isNegative(params.latency)) {
             this._logger.error(
               "Latency parameter isn't a number or is negative. Skipping.",
             );
             break;
+          }
+          if (latency === 0) {
+            // 0 means "keep the current latency", as in goto() and attach().
+            // Raised to the minimum it would be a decrease nobody asked for.
+            this._logger.warn("Latency parameter is 0. Skipping.");
+            break;
+          }
+          if (latency < MIN_LATENCY) {
+            this._warnLatencyRaised();
+            latency = MIN_LATENCY;
           }
           if (latency !== this._config.latency) {
             latencyParams.prevLatency = this._config.latency;
@@ -501,21 +534,22 @@ export class NimioLive {
           }
 
           let latencyTolerance = parseInt(params.latencyTolerance);
-          if (isNaN(latencyTolerance) || latencyTolerance < 0) {
+          if (
+            isNaN(latencyTolerance) ||
+            this._isNegative(params.latencyTolerance)
+          ) {
             this._logger.error(
               "Latency tolerance isn\'t a number or is negative. Skipping.",
             );
             break;
           }
 
-          if (
-            latencyTolerance > 0 &&
-            latencyTolerance < this._config.latency + 50
-          ) {
+          const away = this._awayFromLatency(latencyTolerance);
+          if (away !== latencyTolerance) {
             this._logger.warn(
-              `Latency tolerance can't be less or too close to the latency parameter. Automatically adjusting latency tolerance to ${this._config.latency + 50}`,
+              `Latency tolerance can't be less or too close to the latency parameter. Automatically adjusting latency tolerance to ${away}`,
             );
-            latencyTolerance = this._config.latency + 50;
+            latencyTolerance = away;
           }
 
           if (latencyTolerance !== this._config.latencyTolerance) {
@@ -530,6 +564,20 @@ export class NimioLive {
           );
           break;
       }
+    }
+    if (
+      latencyParams.latency > 0 &&
+      latencyParams.latencyTolerance === undefined &&
+      this._config.latencyTolerance > 0
+    ) {
+      // The latency controller keeps the tolerance as a distance from the
+      // latency, so it needs the tolerance again with a new latency. The
+      // new latency may have reached it: the tolerance then follows, with
+      // no warning, because the caller gave none.
+      this._config.latencyTolerance = this._awayFromLatency(
+        this._config.latencyTolerance,
+      );
+      latencyParams.latencyTolerance = this._config.latencyTolerance;
     }
     if (latencyParams.count > 0) {
       this._updateLatencyParams(latencyParams);
@@ -570,6 +618,32 @@ export class NimioLive {
     // }
     // TODO: complete implementation of this method
     return 0;
+  }
+
+  // Two checks: parseInt() turns -0.5 into -0, which is not below zero,
+  // and parseFloat() does the same with "-0x10", which parseInt() reads
+  // as -16.
+  _isNegative(value) {
+    return parseInt(value) < 0 || parseFloat(value) < 0;
+  }
+
+  // A tolerance that is set (0 means not set) stays at least 50 ms above the
+  // latency.
+  _awayFromLatency(latencyTolerance) {
+    const min = this._config.latency + 50;
+    return latencyTolerance > 0 && latencyTolerance < min
+      ? min
+      : latencyTolerance;
+  }
+
+  _atLeastMinLatency(latencyMs) {
+    return latencyMs >= 0 && latencyMs < MIN_LATENCY ? MIN_LATENCY : latencyMs;
+  }
+
+  _warnLatencyRaised() {
+    this._logger.warn(
+      `Latency parameter can't be less than ${MIN_LATENCY} ms. Automatically adjusting latency to ${MIN_LATENCY}`,
+    );
   }
 
   _attachUI(ui, { idle = false } = {}) {
@@ -613,8 +687,11 @@ export class NimioLive {
       return true;
     }
 
+    // The main thread moves the playback clock until the audio worklet
+    // can; from then on this loop only reads the position.
+    this._checkClockDriver();
     let curPlayedTsUs;
-    if (this._audioCtxProvider.isSuspended()) {
+    if (this._state.getClockDriver() === 0) {
       curPlayedTsUs = this._latencyCtrl.incCurrentVideoTime(this._speed);
     } else {
       curPlayedTsUs = this._latencyCtrl.checkStateAndLoadCurrentTsUs();
@@ -927,6 +1004,7 @@ export class NimioLive {
     this._state.setVideoLatestTsUs(0);
     this._state.setAudioLatestTsUs(0);
     this._state.resetCurrentTsSmp();
+    this._resetClockState();
     this._resetPlaybackTimestamps();
 
     this._cancelPauseTimeout();
@@ -1070,6 +1148,10 @@ export class NimioLive {
       }
     }
 
+    // a new id for every node: a processor left running from an earlier
+    // node can never take itself for the driver named in the shared state
+    procOptions.clockId = ++this._clockNodeSeq;
+
     this._audioNode = new AudioWorkletNode(
       this._audioContext,
       "audio-nimio-processor",
@@ -1079,6 +1161,11 @@ export class NimioLive {
         outputChannelCount: [channels],
         processorOptions: procOptions,
       },
+    );
+    this._audioNodeId = procOptions.clockId;
+    this._audioNodeAlive = false;
+    this._audioNode.port.addEventListener("message", (event) =>
+      this._onAudioNodeMessage(event),
     );
 
     this._audioNode.port.start();
@@ -1091,6 +1178,7 @@ export class NimioLive {
     }
 
     this._audioCtrl.connectSource(this._audioNode, channels);
+    this._audioCtxProvider.onContextRunning(() => this._checkClockDriver());
 
     if (this._config.syncBuffer > 0) {
       let smc = new SyncModeClock(this._audioNode.port);
@@ -1141,6 +1229,13 @@ export class NimioLive {
       this._audioCtrl.reset();
       this._audioContext = this._audioNode = this._audioWorkletReady = null;
     }
+    // A dropped node must not keep the clock: its processor may never run
+    // again, and the node that replaces it (real audio after no-audio mode)
+    // could not take over. The clock is the main thread's again until that
+    // node is alive.
+    if (this._state.getClockDriver() !== 0) this._state.setClockDriver(0);
+    this._audioNodeId = 0;
+    this._audioNodeAlive = false;
     if (this._audioBuffer) {
       this._audioBuffer.reset();
     }
@@ -1184,14 +1279,51 @@ export class NimioLive {
     this._latencyCtrl.speedFn = this._setSpeed.bind(this);
   }
 
+  // The audio worklet reports once that it processes audio. A running
+  // context alone does not prove it.
+  _onAudioNodeMessage(event) {
+    const msg = event.data;
+    if (!msg || msg.type !== "clock-alive") return;
+    if (!this._audioNodeId || msg.id !== this._audioNodeId) return;
+
+    this._audioNodeAlive = true;
+    this._checkClockDriver();
+  }
+
+  // Gives the playback clock to the current audio node once it can drive:
+  // the node exists, its context runs and it reported alive. The report can
+  // arrive before the context's own "running" event, so this runs on both,
+  // and on every tick of the render loop. The main thread is the only
+  // writer of the driver slot.
+  _checkClockDriver() {
+    if (!this._audioNode || !this._audioNodeAlive) return;
+    if (!this._audioCtxProvider.isRunning()) return;
+    if (this._state.getClockDriver() !== 0) return;
+
+    this._logger.debug(`Audio node ${this._audioNodeId} drives the clock`);
+    this._state.setClockDriver(this._audioNodeId);
+  }
+
+  // After a reset the main thread drives and playback waits for data.
+  _resetClockState() {
+    this._state.setClockDriver(0);
+    this._state.setWaitingForData(true);
+  }
+
+  // Both latency controllers (this one and the worklet's) take the new
+  // thresholds, but they share one playback position: only one side may seek
+  // on a lowered latency, or the position would move twice. It is the side
+  // the shared state names as the clock's driver.
   _updateLatencyParams(params) {
+    const driver = this._state.getClockDriver();
+    const workletSeeks = driver !== 0 && driver === this._audioNodeId;
     if (this._audioNode) {
       this._audioNode.port.postMessage({
         type: "latency-params",
-        data: params,
+        data: { ...params, seek: workletSeeks },
       });
     }
-    this._latencyCtrl.setParams(params);
+    this._latencyCtrl.setParams({ ...params, seek: !workletSeeks });
   }
 
   _createMediaGrabber(params) {

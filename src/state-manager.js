@@ -171,6 +171,22 @@ export class StateManager {
     return this._store32(IDX.CURRENT_SPEED, val * 10_000);
   }
 
+  getClockDriver() {
+    return this._load32(IDX.CLOCK_DRIVER);
+  }
+
+  setClockDriver(id) {
+    this._store32(IDX.CLOCK_DRIVER, id);
+  }
+
+  isWaitingForData() {
+    return this._load32(IDX.DATA_READY) === 0;
+  }
+
+  setWaitingForData(waiting) {
+    this._store32(IDX.DATA_READY, waiting ? 0 : 1);
+  }
+
   _bufTypeIdx(type) {
     return type === "short"
       ? IDX.MIN_BUFFER_SHORT
