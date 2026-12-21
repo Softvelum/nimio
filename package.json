@@ -67,6 +67,7 @@
     "test": "vitest",
     "test:ci": "vitest run",
     "test:browser": "vitest run --config vitest.browser.config.js",
+    "test:browser:all": "NIMIO_BROWSERS=chromium,webkit vitest run --config vitest.browser.config.js && NIMIO_ISOLATED=1 NIMIO_BROWSERS=chromium,webkit vitest run --config vitest.browser.config.js",
     "coverage": "npx vitest run --coverage tests",
     "prepublishOnly": "npm run test:ci && npm run build:pkg"
   },
